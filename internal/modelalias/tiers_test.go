@@ -6,12 +6,12 @@ import (
 )
 
 func TestTierNames(t *testing.T) {
-	for _, name := range []string{"best", "BEST", "Shit", "ag/best", " provider/best"} {
-		if tier, ok := TierName(name); !ok || (tier != TierBest && tier != TierShit) {
+	for _, name := range []string{"auto-best", "AUTO-BEST", "Auto-Cheap", "free", "FREE", "ag/auto-best", " provider/auto-best", "provider/free"} {
+		if tier, ok := TierName(name); !ok || (tier != TierBest && tier != TierCheap && tier != TierFree) {
 			t.Fatalf("TierName(%q) = %q, %v", name, tier, ok)
 		}
 	}
-	for _, name := range []string{"", "*", "bestx", "gpt-best", "shitstorm", "auto", "free"} {
+	for _, name := range []string{"", "*", "best", "shit", "bestx", "gpt-best", "auto", "free-model"} {
 		if _, ok := TierName(name); ok {
 			t.Fatalf("TierName(%q) must not be a tier", name)
 		}
@@ -21,8 +21,21 @@ func TestTierNames(t *testing.T) {
 	}
 }
 
+func TestIsFreeModelName(t *testing.T) {
+	for _, name := range []string{"deepseek/deepseek-r1:free", "qwen-3-free", "free-gpt-4o-mini", "llama-3.3-70b_free", "gemini-2.5-flash (free)"} {
+		if !IsFreeModelName(name) {
+			t.Fatalf("IsFreeModelName(%q) = false, want true", name)
+		}
+	}
+	for _, name := range []string{"free", "FREE", "free-model", "freechat", "claude-opus-4.6", "gpt-5.6"} {
+		if IsFreeModelName(name) {
+			t.Fatalf("IsFreeModelName(%q) = true, want false", name)
+		}
+	}
+}
+
 func TestIsJunkName(t *testing.T) {
-	for _, name := range []string{"free", "FREE", "free-model", "unknown", "placeholder", "test", "demo", "sandbox", "step-router-v1", "router", "routerv2", "ag/router-v1"} {
+	for _, name := range []string{"free-model", "free-tier", "unknown", "placeholder", "test", "demo", "sandbox", "step-router-v1", "router", "routerv2", "ag/router-v1"} {
 		if !IsJunkName(name) {
 			t.Fatalf("IsJunkName(%q) = false, want true", name)
 		}
@@ -35,7 +48,7 @@ func TestIsJunkName(t *testing.T) {
 }
 
 func TestIsChatModel(t *testing.T) {
-	for _, name := range []string{"text-embedding-v4", "text-embedding-v3", "agnes-image-2.5-flash", "agnes-video-2.5", "stepaudio-2.5-chat", "whisper-large", "reranker-v2"} {
+	for _, name := range []string{"text-embedding-v4", "text-embedding-v3", "agnes-image-2.5-flash", "agnes-video-2.5", "stepaudio-2.5-chat", "whisper-large", "reranker-v2", "nvidia/llama-3.1-nemotron-safety-guard-8b-v3", "nvidia/llama-3.1-nemoguard-8b-content-safety", "meta/llama-guard-3-8b", "llama-prompt-guard-2-22m", "deepseek-ocr", "paddleocr-vl"} {
 		if IsChatModel(name) {
 			t.Fatalf("IsChatModel(%q) = true, want false", name)
 		}
@@ -54,19 +67,19 @@ func TestTierCandidatesHeuristicOrder(t *testing.T) {
 	}
 	best := TierCandidates(models, TierBest)
 	if len(best) == 0 || best[0] != "claude-opus-4.6" {
-		t.Fatalf("best[0] = %v, want claude-opus-4.6 first", best)
+		t.Fatalf("auto-best[0] = %v, want claude-opus-4.6 first", best)
 	}
-	shit := TierCandidates(models, TierShit)
-	if len(shit) == 0 || shit[0] != "minimax-m2.1-highspeed" {
-		t.Fatalf("shit[0] = %v, want minimax-m2.1-highspeed first", shit)
+	cheap := TierCandidates(models, TierCheap)
+	if len(cheap) == 0 || cheap[0] != "minimax-m2.1-highspeed" {
+		t.Fatalf("auto-cheap[0] = %v, want minimax-m2.1-highspeed first", cheap)
 	}
 	// Junk, non-chat and duplicate families never appear.
-	for _, name := range append(append([]string(nil), best...), shit...) {
+	for _, name := range append(append([]string(nil), best...), cheap...) {
 		if !SelectableModel(name) {
 			t.Fatalf("tier walk contains unselectable model %q", name)
 		}
 	}
-	for _, walk := range [][]string{best, shit} {
+	for _, walk := range [][]string{best, cheap} {
 		for i, name := range walk {
 			for _, later := range walk[i+1:] {
 				if FamilyKey(name) == FamilyKey(later) {
@@ -75,8 +88,8 @@ func TestTierCandidatesHeuristicOrder(t *testing.T) {
 			}
 		}
 	}
-	if !reflect.DeepEqual(best, reverse(shit)) && len(best) != len(shit) {
-		t.Fatalf("tier walks disagree in length: %v vs %v", best, shit)
+	if !reflect.DeepEqual(best, reverse(cheap)) && len(best) != len(cheap) {
+		t.Fatalf("tier walks disagree in length: %v vs %v", best, cheap)
 	}
 }
 
@@ -88,6 +101,9 @@ func TestTierCandidatesCap(t *testing.T) {
 	walk := TierCandidates(models, TierBest)
 	if len(walk) != MaxTierCandidates {
 		t.Fatalf("tier walk length = %d, want %d", len(walk), MaxTierCandidates)
+	}
+	if got := RankTierCandidates(models, TierBest); len(got) != len(models) {
+		t.Fatalf("runtime ranking lost fallback families: %v", got)
 	}
 }
 

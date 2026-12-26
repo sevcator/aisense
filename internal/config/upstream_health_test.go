@@ -5,9 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
-
-	"aisense/internal/hitchance"
 )
 
 func healthPersistenceManager(t *testing.T) (*Manager, string) {
@@ -85,11 +82,10 @@ func TestUpstreamHealthPersistsSuccessWithoutLiveCredentials(t *testing.T) {
 			t.Fatalf("unexpected persisted field %s", field)
 		}
 	}
-	before, _ := os.ReadFile(path)
+	previousSuccess := *reloaded.Get().Upstreams[0].Health.LastSuccessAt
 	observeHealth(t, m, m.Get().Upstreams[0], true)
-	after, _ := os.ReadFile(path)
-	if string(before) != string(after) {
-		t.Fatal("repeated immediate success rewrote config unnecessarily")
+	if !m.Get().Upstreams[0].Health.LastSuccessAt.After(previousSuccess) {
+		t.Fatal("latest successful response did not refresh its persisted timestamp")
 	}
 }
 func TestUpstreamHealthLateSuccessCannotEraseFailure(t *testing.T) {
@@ -110,17 +106,7 @@ func TestUpstreamHealthLateSuccessCannotEraseFailure(t *testing.T) {
 		t.Fatalf("fresh revalidation ignored: %s", h)
 	}
 }
-func TestUpstreamHealthCannotRacePersistedRestriction(t *testing.T) {
-	m, _ := healthPersistenceManager(t)
-	old := m.Get().Upstreams[0]
-	if err := m.ObserveHitchance(old, "synthetic-secret", "model", hitchance.Decision{Action: "demote", Scope: "endpoint", RuleID: "synthetic", Category: "transient", Cooldown: time.Hour}); err != nil {
-		t.Fatal(err)
-	}
-	observeHealth(t, m, old, true)
-	if h := storedHealth(t, m); string(h["status"]) == `"available"` {
-		t.Fatal("old success outran persisted failure")
-	}
-}
+
 func TestUpstreamHealthIgnoresEditedAndDisabledSnapshots(t *testing.T) {
 	for _, edit := range []string{"endpoint", "auth", "disabled", "removed"} {
 		t.Run(edit, func(t *testing.T) {
@@ -159,7 +145,7 @@ func TestUpstreamHealthIgnoresEditedAndDisabledSnapshots(t *testing.T) {
 }
 func TestUpstreamHealthObservesSuccessWhenPolicyDisabled(t *testing.T) {
 	m, _ := healthPersistenceManager(t)
-	if err := m.Update(func(c *Config) error { c.Hitchance.Enabled = false; return nil }); err != nil {
+	if err := m.Update(func(c *Config) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	observeHealth(t, m, m.Get().Upstreams[0], true)

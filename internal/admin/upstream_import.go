@@ -37,6 +37,10 @@ type ImportSkipped struct {
 	Reason string `json:"reason"`
 }
 
+// upstreamImportMarkerRe matches entry-numbering lines like "#1", "#2" or
+// "1." that some exports emit as separators between entries.
+var upstreamImportMarkerRe = regexp.MustCompile(`^#?[0-9]+[.)]?$`)
+
 // ImportResult is the outcome of a mass-import paste.
 type ImportResult struct {
 	Upstreams []*config.Upstream
@@ -102,7 +106,14 @@ func parseUpstreamImports(text string) ImportResult {
 		for _, bullet := range []string{"- ", "* ", "+ "} {
 			line = strings.TrimPrefix(line, bullet)
 		}
-		lines = append(lines, strings.TrimSpace(line))
+		line = strings.TrimSpace(line)
+		// Entry-numbering markers ("#1", "1.", "2)") separate pasted entries;
+		// they carry no credential and must not terminate an open URL block.
+		if upstreamImportMarkerRe.MatchString(line) {
+			lines = append(lines, "")
+			continue
+		}
+		lines = append(lines, line)
 	}
 	text = strings.TrimSpace(strings.Join(lines, "\n"))
 	if strings.HasPrefix(text, "{") || strings.HasPrefix(text, "[") && !strings.HasPrefix(text, "[http") {

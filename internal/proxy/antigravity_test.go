@@ -436,11 +436,11 @@ func TestNonAntigravityRoutePassthroughByteIdentical(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("status %d: %s", w.Code, w.Body.String())
 	}
-	var expected map[string]any
+	var expected map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(clientBody), &expected); err != nil {
 		t.Fatal(err)
 	}
-	expected["model"] = "provider/gemini-3.8-flash"
+	expected["model"] = json.RawMessage(`"provider/gemini-3.8-flash"`)
 	wantBody, _ := json.Marshal(expected)
 	if string(upstreamBody) != string(wantBody) {
 		t.Fatalf("non-ag body mutated:\n got: %s\nwant: %s", upstreamBody, wantBody)

@@ -281,7 +281,7 @@ func TestImportPipeModelLists(t *testing.T) {
 	for raw, canonical := range map[string]string{
 		"cbai/glm-5.1":                      "glm-5.1",
 		"cbai/glm-5.2":                      "glm-5.2",
-		"cf/@cf/meta/llama-3.2-1b-instruct": "llama-3.2.1b-instruct",
+		"cf/@cf/meta/llama-3.2-1b-instruct": "llama-3.2-1b-instruct",
 	} {
 		if !slices.Contains(u.Models, canonical) {
 			t.Fatalf("canonical %q missing from Models %v", canonical, u.Models)

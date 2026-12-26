@@ -14,6 +14,8 @@ import (
 
 func TestDisabledHiddenAndKeyBlockedPresentationIncludingCache(t *testing.T) {
 	p, cfg := newTestGateway(t, func(c *config.Config) {
+		// Synthetic fixture names are explicitly admitted to test visibility.
+		c.Models.TierAgentAllowModels = []string{"gpt-visible", "gpt-hidden"}
 		c.Upstreams = []*config.Upstream{
 			{ID: "visible", Enabled: true, Models: []string{"gpt-visible"}},
 			{ID: "disabled", Enabled: false, Models: []string{"gpt-disabled"}},
@@ -25,7 +27,7 @@ func TestDisabledHiddenAndKeyBlockedPresentationIncludingCache(t *testing.T) {
 		p.setCachedUpstream("openai", up.Models[0], up, "")
 		p.recordUsedModel(up.Models[0])
 	}
-	if got := modelsListIDs(t, p); !reflect.DeepEqual(got, []string{"best", "gpt-visible", "shit"}) {
+	if got := modelsListIDs(t, p); !reflect.DeepEqual(got, []string{"auto-best", "auto-cheap", "gpt-visible"}) {
 		t.Fatal(got)
 	}
 	if got := p.UsedModels(); !reflect.DeepEqual(got, []string{"gpt-visible"}) {
@@ -50,7 +52,7 @@ func TestDisabledHiddenAndKeyBlockedPresentationIncludingCache(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := modelsListIDs(t, p); !reflect.DeepEqual(got, []string{"best", "gpt-hidden", "shit"}) {
+	if got := modelsListIDs(t, p); !reflect.DeepEqual(got, []string{"auto-best", "auto-cheap", "gpt-hidden"}) {
 		t.Fatal(got)
 	}
 	if got := p.CachedUpstreams(); len(got) != 1 || got[0].UpstreamID != "hidden" {

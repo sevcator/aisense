@@ -10,6 +10,9 @@ import (
 func KeyFingerprint(key string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(key))) }
 
 func (u *Upstream) KeyModelBlocked(key, raw string) bool {
+	if len(u.KeyBlockedModels) == 0 {
+		return false
+	}
 	for _, blocked := range u.KeyBlockedModels[KeyFingerprint(key)] {
 		if blocked == raw {
 			return true
@@ -19,7 +22,10 @@ func (u *Upstream) KeyModelBlocked(key, raw string) bool {
 }
 
 func (u *Upstream) ModelKeyAvailable(raw string) bool {
-	keys := u.APIKeys
+	if len(u.KeyBlockedModels) == 0 {
+		return true
+	}
+	keys := NormalizeAPIKeys(u.APIKeys)
 	if u.AuthMode == "none" || u.AuthMode == "oauth" || u.AuthMode == "passthrough" || len(keys) == 0 {
 		keys = []string{""}
 	}
@@ -31,7 +37,15 @@ func (u *Upstream) ModelKeyAvailable(raw string) bool {
 	return false
 }
 
-func (u *Upstream) ModelsVisible() bool { return u != nil && u.Enabled && !u.HiddenInvalid }
+func (u *Upstream) ModelsVisible() bool {
+	if u == nil || !u.Enabled || u.HiddenInvalid {
+		return false
+	}
+	if u.AuthMode != "swap" {
+		return true
+	}
+	return len(NormalizeAPIKeys(u.APIKeys)) > 0
+}
 
 // allowedByWhitelist reports whether the upstream's AllowedModels list admits
 // the model. An empty list means no whitelist is configured: everything not
@@ -49,19 +63,68 @@ func (u *Upstream) AllowedByWhitelist(model string) bool {
 }
 
 func (u *Upstream) ModelVisible(model string) bool {
-	if u == nil {
+	if !u.ModelsVisible() {
 		return false
 	}
-	for _, blocked := range u.BlockedModels {
-		if blocked == "*" || modelalias.Matches(blocked, model) {
-			return false
+	blocked := func(candidate string) bool {
+		for _, b := range u.BlockedModels {
+			if b == "*" || modelalias.Matches(b, candidate) {
+				return true
+			}
 		}
+		return false
+	}
+	if blocked(model) {
+		return false
 	}
 	if !u.AllowedByWhitelist(model) {
 		return false
 	}
-	for _, raw := range u.VisibleModelNames() {
-		if raw == "*" || modelalias.Matches(raw, model) {
+	var blocks []map[string]bool
+	hasKeyBlocks := len(u.KeyBlockedModels) > 0
+	if hasKeyBlocks {
+		keys := NormalizeAPIKeys(u.APIKeys)
+		if u.AuthMode == "none" || u.AuthMode == "oauth" || u.AuthMode == "passthrough" || len(keys) == 0 {
+			keys = []string{""}
+		}
+		blocks = make([]map[string]bool, len(keys))
+		for i, key := range keys {
+			blocks[i] = map[string]bool{}
+			for _, raw := range u.KeyBlockedModels[KeyFingerprint(key)] {
+				blocks[i][raw] = true
+			}
+		}
+	}
+	rawKeyAvailable := func(raw string) bool {
+		if !hasKeyBlocks {
+			return true
+		}
+		for _, kb := range blocks {
+			if !kb[raw] {
+				return true
+			}
+		}
+		return false
+	}
+	for _, m := range u.Models {
+		if blocked(m) {
+			continue
+		}
+		routes := u.ModelAliases[m]
+		if len(routes) == 0 {
+			routes = []string{m}
+		}
+		modelHasRoute := false
+		for _, raw := range routes {
+			if blocked(raw) || !rawKeyAvailable(raw) {
+				continue
+			}
+			modelHasRoute = true
+			if raw == "*" || modelalias.Matches(raw, model) {
+				return true
+			}
+		}
+		if modelHasRoute && (m == "*" || modelalias.Matches(m, model)) {
 			return true
 		}
 	}
@@ -99,12 +162,15 @@ func (u *Upstream) VisibleModelNames() []string {
 		if blocked(model) {
 			continue
 		}
+		if !u.AllowedByWhitelist(model) {
+			continue
+		}
 		routes := u.ModelAliases[model]
 		if len(routes) == 0 {
 			routes = []string{model}
 		}
 		for _, raw := range routes {
-			if blocked(raw) {
+			if blocked(raw) || !u.AllowedByWhitelist(raw) {
 				continue
 			}
 			for _, keyBlocks := range blocks {

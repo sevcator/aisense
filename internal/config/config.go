@@ -1,6 +1,8 @@
 package config
 
 import (
+	"aisense/internal/modelalias"
+	"aisense/internal/vault"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -8,15 +10,10 @@ import (
 	"os"
 	pathpkg "path"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"aisense/internal/hitchance"
-	"aisense/internal/modelalias"
-	"aisense/internal/vault"
 )
 
 type ListenerCfg struct {
@@ -26,16 +23,34 @@ type ListenerCfg struct {
 }
 
 type AdminCfg struct {
-	Enabled  bool   `json:"enabled"`
-	Port     int    `json:"port"`
-	Path     string `json:"path"`
-	Username string `json:"username,omitempty"`
-	Password string `json:"password,omitempty"`
-	Token    string `json:"token,omitempty"` // legacy: migrated to Password on startup
+	Enabled                  bool                     `json:"enabled"`
+	Port                     int                      `json:"port"`
+	Path                     string                   `json:"path"`
+	Username                 string                   `json:"username,omitempty"`
+	Password                 string                   `json:"password,omitempty"`
+	Token                    string                   `json:"token,omitempty"` // legacy: migrated to Password on startup
+	KeyManagementToken       string                   `json:"key_management_token,omitempty"`
+	KeyManagementPermissions KeyManagementPermissions `json:"key_management_permissions"`
 	// TOTPSecret enables two-factor authentication for the admin panel when
 	// non-empty (base32 RFC 6238 secret).
 	TOTPSecret      string `json:"totp_secret,omitempty"`
 	TOTPLastCounter int64  `json:"totp_last_counter,omitempty"`
+}
+
+// KeyManagementPermissions are the independent operations exposed by the
+// scoped key-management API. All permissions default to false.
+type KeyManagementPermissions struct {
+	AddAPIKeys           bool `json:"add_api_keys"`
+	TestAPIKeys          bool `json:"test_api_keys"`
+	DeleteAPIKeys        bool `json:"delete_api_keys"`
+	ViewAPIKeys          bool `json:"view_api_keys"`
+	CreateAISenseAPIKeys bool `json:"create_aisense_api_keys"`
+	DeleteAISenseAPIKeys bool `json:"delete_aisense_api_keys"`
+	ViewAISenseAPIKeys   bool `json:"view_aisense_api_keys"`
+	ViewAPIProviders     bool `json:"view_api_providers"`
+	CreateAPIProviders   bool `json:"create_api_providers"`
+	DeleteAPIProviders   bool `json:"delete_api_providers"`
+	ChangeAISenseConfig  bool `json:"change_aisense_config"`
 }
 
 type ServerCfg struct {
@@ -48,51 +63,129 @@ type UsageCfg struct {
 	Enabled bool `json:"enabled"`
 }
 
+// DubiasCfg controls automatic background Dubias model fingerprint checks.
+type DubiasCfg struct {
+	DailyCheck *bool `json:"daily_check,omitempty"`
+}
+
+func (c DubiasCfg) DailyCheckEnabled() bool {
+	return c.DailyCheck == nil || *c.DailyCheck
+}
+
 type ModelDiscoveryCfg struct {
 	Enabled                bool `json:"enabled"`
 	RefreshIntervalMinutes int  `json:"refresh_interval_minutes"`
+	Parallelism            int  `json:"parallelism"`
 	// AutoFixProblems: on "The plain HTTP request was sent to HTTPS port"
 	// errors, rewrite the upstream base_url from http:// to https:// (and
-	// merge with an existing https twin — see fixUpstreamToHTTPS).
+	// merge with an existing https twin — see fixUpstreamToHTTPS). A reachable
+	// base whose path lists no models and serves no recognizable inference
+	// operation also moves to another API root of the same host that lists
+	// models with the same credentials (missing /v1, retired version, ...).
 	AutoFixProblems bool `json:"auto_fix_problems"`
 	// IgnoreCertErrors: skip TLS certificate verification for upstream
 	// requests (model discovery, upstream test, proxy forwarding).
 	IgnoreCertErrors bool `json:"ignore_cert_errors"`
 }
 
-// ModelsCfg controls model list presentation and variant routing.
+// ModelsCfg controls model list presentation, variant routing and tier policy.
 type ModelsCfg struct {
+	// AutomaticFallback treats a named chat model as a preference and lets
+	// another permitted agent model answer when its cached routes cannot.
+	// Off by default to preserve exact model selection for other installations.
+	AutomaticFallback bool `json:"automatic_fallback"`
+	// AutomaticVariants picks the best healthy raw variant of a requested model
+	// across all unfiltered upstream models (free, batch/long-context, effort,
+	// coding/tools, speed, and healthy fallbacks) while preserving exact family.
+	AutomaticVariants bool `json:"automatic_variants"`
+	// TextMatchPercentage is the minimum unique fuzzy name match accepted by
+	// routing and model-list presentation. Zero selects the default.
+	TextMatchPercentage int   `json:"text_match_percentage,omitempty"`
 	ReasoningVariants   *bool `json:"reasoning_variants,omitempty"`
 	PreferOtherVariants bool  `json:"prefer_other_variants"`
 	// FastMode hides "-fast" model variants from the model list and prefers
 	// them over the regular model when one exists upstream.
-	FastMode bool `json:"fast_mode"`
+	FastMode      bool  `json:"fast_mode"`
+	CodexVariants bool  `json:"codex_variants"`
+	DateVariants  *bool `json:"date_variants,omitempty"`
+	BadVariants   bool  `json:"bad_variants"`
+	// VariantOrder controls the category priority for variant routing and
+	// presentation. Categories earlier in the list are preferred. Default:
+	// ["original", "codex", "reasoning", "date", "other"].
+	VariantOrder []string `json:"variant_order,omitempty"`
+	// CustomVariants are additional suffix words treated as hideable variants.
+	CustomVariants []string `json:"custom_variants,omitempty"`
+	// VariantLevels replaces all legacy fields above when set.
+	VariantLevels []modelalias.VariantLevel `json:"variant_levels,omitempty"`
+	// TierIgnoredModels excludes exact names or * patterns from automatic
+	// auto-best/auto-cheap routing, without disabling direct model requests.
+	TierIgnoredModels []string `json:"tier_ignored_models,omitempty"`
+	// TierAgentFilter defaults to true when absent. Manual admissions do not
+	// override TierIgnoredModels.
+	TierAgentFilter      *bool    `json:"tier_agent_filter,omitempty"`
+	TierAgentAllowModels []string `json:"tier_agent_allow_models,omitempty"`
+	// VisionFallbacks lists, per text-only model, the vision models that answer
+	// its requests carrying images, in order; when none answers, the model
+	// itself answers with the images replaced by a note. Absent or null uses
+	// DefaultVisionFallbacks; {} turns the feature off.
+	VisionFallbacks map[string][]string `json:"vision_fallbacks"`
 }
 
-// TierPricingCfg controls the online price catalog behind the built-in
-// "best"/"shit" tier router. Prices refresh in the background so tier
-// rankings follow the current market rather than a shipped snapshot.
+// TierPricingCfg controls the online public tier & benchmark catalog behind
+// the built-in "auto-best"/"auto-cheap"/"free" router. Data refreshes in the
+// background so rankings follow current benchmarks and market prices.
 type TierPricingCfg struct {
-	Enabled                bool `json:"enabled"`
-	RefreshIntervalMinutes int  `json:"refresh_interval_minutes"`
+	Enabled                bool     `json:"enabled"`
+	RefreshIntervalMinutes int      `json:"refresh_interval_minutes"`
+	Sources                []string `json:"sources,omitempty"`
+}
+
+func (c ModelsCfg) EffectiveTextMatchPercentage() int {
+	return modelalias.NormalizeTextMatchPercentage(c.TextMatchPercentage)
+}
+
+func (c ModelsCfg) Validate() error {
+	if c.TextMatchPercentage != 0 && !modelalias.ValidTextMatchPercentage(c.TextMatchPercentage) {
+		return fmt.Errorf("models.text_match_percentage must be %d..%d", modelalias.MinTextMatchPercentage, modelalias.MaxTextMatchPercentage)
+	}
+	return nil
 }
 
 // Missing reasoning_variants preserves the shipped effort-routing default.
+// Missing date_variants defaults to true (date stamps hidden from the list).
 func (c ModelsCfg) VariantOptions() modelalias.VariantOptions {
-	return modelalias.VariantOptions{Reasoning: c.ReasoningVariants == nil || *c.ReasoningVariants, Other: c.PreferOtherVariants, Fast: c.FastMode}
+	matchPercentage := c.EffectiveTextMatchPercentage()
+	if len(c.VariantLevels) > 0 {
+		return modelalias.VariantOptions{
+			Levels:              c.VariantLevels,
+			TextMatchPercentage: matchPercentage,
+			AutomaticVariants:   c.AutomaticVariants,
+		}
+	}
+	return modelalias.VariantOptions{
+		Reasoning:           c.ReasoningVariants == nil || *c.ReasoningVariants,
+		Other:               c.PreferOtherVariants,
+		Fast:                c.FastMode,
+		Codex:               c.CodexVariants,
+		Date:                c.DateVariants == nil || *c.DateVariants,
+		Bad:                 c.BadVariants,
+		Order:               c.VariantOrder,
+		Custom:              c.CustomVariants,
+		TextMatchPercentage: matchPercentage,
+		AutomaticVariants:   c.AutomaticVariants,
+	}
 }
 
 type Upstream struct {
-	Health         *UpstreamHealth            `json:"health,omitempty"`
-	HitchanceState map[string]hitchance.State `json:"hitchance_state,omitempty"`
-	ID             string                     `json:"id"`
-	Name           string                     `json:"name"`
-	Type           string                     `json:"type"` // legacy identity hint, not a protocol filter
-	BaseURL        string                     `json:"base_url"`
-	APIKeys        []string                   `json:"api_keys,omitempty"`
-	Models         []string                   `json:"models"`
-	ModelAliases   map[string][]string        `json:"model_aliases,omitempty"`
-	BlockedModels  []string                   `json:"blocked_models,omitempty"`
+	Health        *UpstreamHealth     `json:"health,omitempty"`
+	ID            string              `json:"id"`
+	Name          string              `json:"name"`
+	Type          string              `json:"type"` // legacy identity hint, not a protocol filter
+	BaseURL       string              `json:"base_url"`
+	APIKeys       []string            `json:"api_keys,omitempty"`
+	Models        []string            `json:"models"`
+	ModelAliases  map[string][]string `json:"model_aliases,omitempty"`
+	BlockedModels []string            `json:"blocked_models,omitempty"`
 	// AllowedModels is the whitelist counterpart of BlockedModels: when set,
 	// only these model patterns are visible and routable on this upstream.
 	AllowedModels []string `json:"allowed_models,omitempty"`
@@ -154,43 +247,60 @@ type ProxyCfg struct {
 	CheckURL         string        `json:"check_url"` // exit-IP canary
 	ExcludeCountries []string      `json:"exclude_countries"`
 	PublicSources    []string      `json:"public_sources,omitempty"`
-	Tor              TorCfg        `json:"tor,omitempty"`
 	List             []*ProxyEntry `json:"list"`
 }
 
-type TorCfg struct {
-	Enabled      bool   `json:"enabled"`
-	SOCKSPort    int    `json:"socks_port"`
-	RestartAfter int    `json:"restart_after"`
-	Config       string `json:"config,omitempty"`
-}
+const (
+	APIKeyTypeUse        = "use"
+	APIKeyTypeManagement = "management"
+)
 
 type APIKey struct {
 	ID            string   `json:"id"`
 	Name          string   `json:"name"`
 	Key           string   `json:"key,omitempty"`
+	Type          string   `json:"type,omitempty"` // "use" (default) or "management"
 	Enabled       bool     `json:"enabled"`
 	AllowedModels []string `json:"allowed_models"`
 	// BlockedModels is the blacklist counterpart of AllowedModels: a matching
 	// model is refused for this key even when whitelists would allow it.
-	BlockedModels []string  `json:"blocked_models,omitempty"`
-	RPM           int       `json:"rpm"`
-	RPD           int       `json:"rpd"`
-	TPD           int       `json:"tpd"`
-	CreatedAt     time.Time `json:"created_at"`
-	LastUsed      time.Time `json:"last_used,omitempty"`
+	BlockedModels []string                  `json:"blocked_models,omitempty"`
+	RPM           int                       `json:"rpm"`
+	RPD           int                       `json:"rpd"`
+	TPD           int                       `json:"tpd"`
+	Permissions   *KeyManagementPermissions `json:"permissions,omitempty"`
+	CreatedAt     time.Time                 `json:"created_at"`
+	LastUsed      time.Time                 `json:"last_used,omitempty"`
+}
+
+func (k *APIKey) IsManagement() bool {
+	return k != nil && strings.EqualFold(strings.TrimSpace(k.Type), APIKeyTypeManagement)
+}
+
+func (k *APIKey) EffectiveType() string {
+	if k.IsManagement() {
+		return APIKeyTypeManagement
+	}
+	return APIKeyTypeUse
+}
+
+func (k *APIKey) EffectivePermissions() KeyManagementPermissions {
+	if k == nil || k.Permissions == nil {
+		return KeyManagementPermissions{}
+	}
+	return *k.Permissions
 }
 
 type Config struct {
 	CredentialsRevision string            `json:"credentials_revision,omitempty"`
-	Hitchance           hitchance.Config  `json:"hitchance"`
+	Routing             RoutingCfg        `json:"routing"`
 	AutoModelsDiscovery bool              `json:"auto_models_discovery"`
-	LoggingEnabled      bool              `json:"logging_enabled"`
 	Server              ServerCfg         `json:"server"`
 	Usage               UsageCfg          `json:"usage"`
 	ModelDiscovery      ModelDiscoveryCfg `json:"model_discovery"`
 	Models              ModelsCfg         `json:"models"`
 	TierPricing         TierPricingCfg    `json:"tier_pricing"`
+	Dubias              DubiasCfg         `json:"dubias"`
 	Proxies             ProxyCfg          `json:"proxies"`
 	Upstreams           []*Upstream       `json:"upstreams"`
 	APIKeys             []*APIKey         `json:"api_keys"`
@@ -204,8 +314,9 @@ type Config struct {
 const DefaultAdminPassword = "admin"
 
 func Default() *Config {
+	dailyDubias := true
 	return &Config{
-		Hitchance: hitchance.Default(),
+		Routing: DefaultRouting(),
 		Server: ServerCfg{
 			OpenAI:    ListenerCfg{Enabled: true, Port: 8080, Path: "/v1"},
 			Anthropic: ListenerCfg{Enabled: true, Port: 8081, Path: "/v1"},
@@ -214,13 +325,14 @@ func Default() *Config {
 		Usage: UsageCfg{
 			Enabled: true,
 		},
-		ModelDiscovery: ModelDiscoveryCfg{Enabled: false, RefreshIntervalMinutes: 60, AutoFixProblems: true},
+		ModelDiscovery: ModelDiscoveryCfg{Enabled: true, RefreshIntervalMinutes: 60, AutoFixProblems: true, Parallelism: 8},
+		Models:         ModelsCfg{TextMatchPercentage: modelalias.DefaultTextMatchPercentage},
 		TierPricing:    TierPricingCfg{Enabled: true, RefreshIntervalMinutes: 60},
+		Dubias:         DubiasCfg{DailyCheck: &dailyDubias},
 		Proxies: ProxyCfg{
 			Enabled:          false,
 			CheckURL:         "https://api.ipify.org",
 			ExcludeCountries: []string{},
-			Tor:              TorCfg{SOCKSPort: 9050, RestartAfter: 100},
 			List:             []*ProxyEntry{},
 		},
 		Upstreams: []*Upstream{},
@@ -229,25 +341,13 @@ func Default() *Config {
 }
 
 type Manager struct {
-	path            string
-	mu              sync.RWMutex
-	cfg             *Config
-	active          atomic.Pointer[Config]
-	validateLogging func(bool) error
+	path   string
+	mu     sync.RWMutex
+	cfg    *Config
+	active atomic.Pointer[Config]
 	// lastWritten is the plain text of the file as this process last wrote it.
 	// Observations that change nothing then cost no encryption and no disk write.
 	lastWritten []byte
-}
-
-// SetLoggingValidator installs the disk check before listeners and Watch start.
-func (m *Manager) SetLoggingValidator(fn func(bool) error) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := fn(m.cfg.LoggingEnabled); err != nil {
-		return err
-	}
-	m.validateLogging = fn
-	return nil
 }
 
 func Load(path string) (*Manager, error) {
@@ -262,20 +362,7 @@ func Load(path string) (*Manager, error) {
 	var original []byte
 	if b, sealed, err := readConfig(path, cfg); err == nil {
 		loaded, wasSealed, original = true, sealed, b
-		if err := migrateHitchanceScheduler(b, &cfg.Hitchance); err != nil {
-			return nil, err
-		}
-		// Untouched copies of older default rule sets become the current rules,
-		// so an updated binary gains new default behavior. Customised policies
-		// never match and are left alone.
-		if reflect.DeepEqual(cfg.Hitchance.Rules, hitchance.PreviousExpandedDefaultRules()) ||
-			reflect.DeepEqual(cfg.Hitchance.Rules, hitchance.LegacyDefaultRules()) ||
-			reflect.DeepEqual(cfg.Hitchance.Rules, hitchance.PreviousDefaultRules()) {
-			cfg.Hitchance.Rules = hitchance.Default().Rules
-		}
-		// Retry cycles are no longer a user limit; old files migrate to
-		// request-scoped retries that continue until the client disconnects.
-		cfg.Hitchance.RetryCycles = 0
+
 	} else {
 		if !os.IsNotExist(err) {
 			// Never treat an unreadable file as empty: that could overwrite keys.
@@ -296,7 +383,10 @@ func Load(path string) (*Manager, error) {
 	normalizeTierPricing(&cfg.TierPricing)
 	normalizeUpstreams(cfg)
 	cfg.Combos = NormalizeCombos(cfg.Combos)
-	if err := cfg.Hitchance.Validate(); err != nil {
+	if err := cfg.Routing.Validate(); err != nil {
+		return nil, err
+	}
+	if err := cfg.Models.Validate(); err != nil {
 		return nil, err
 	}
 	if err := ValidateCombos(cfg.Combos); err != nil {
@@ -336,7 +426,7 @@ func (m *Manager) Path() string {
 // ReadFile returns a complete logical config, including credentials. Tools
 // must treat this result as sensitive and use WriteFile to save it again.
 func ReadFile(path string) ([]byte, error) {
-	cfg := &Config{}
+	cfg := Default()
 	if _, _, err := readConfig(path, cfg); err != nil {
 		return nil, err
 	}
@@ -346,7 +436,7 @@ func ReadFile(path string) ([]byte, error) {
 // ExportFile produces a self-contained plaintext config for transfer. The
 // destination must create its own credential generation and vault.
 func ExportFile(path string) ([]byte, error) {
-	cfg := &Config{}
+	cfg := Default()
 	if _, _, err := readConfig(path, cfg); err != nil {
 		return nil, err
 	}
@@ -383,12 +473,14 @@ func (m *Manager) Update(fn func(*Config) error) error {
 	next.Upstreams = cloneUpstreams(cur.Upstreams)
 	next.APIKeys = cloneAPIKeys(cur.APIKeys)
 	next.Proxies = cloneProxies(cur.Proxies)
-	next.Hitchance = cur.Hitchance.Clone()
 	next.Combos = cloneCombos(cur.Combos)
 	if err := fn(&next); err != nil {
 		return err
 	}
-	if err := next.Hitchance.Validate(); err != nil {
+	if err := next.Routing.Validate(); err != nil {
+		return err
+	}
+	if err := next.Models.Validate(); err != nil {
 		return err
 	}
 	next.Combos = NormalizeCombos(next.Combos)
@@ -400,11 +492,6 @@ func (m *Manager) Update(fn func(*Config) error) error {
 	normalizeModelDiscovery(&next.ModelDiscovery)
 	normalizeTierPricing(&next.TierPricing)
 	normalizeUpstreams(&next)
-	if m.validateLogging != nil && next.LoggingEnabled {
-		if err := m.validateLogging(true); err != nil {
-			return fmt.Errorf("logging: %w", err)
-		}
-	}
 	if err := m.persist(&next); err != nil {
 		return err
 	}
@@ -422,6 +509,7 @@ func (m *Manager) Mutate(fn func(*Config)) {
 	next.Upstreams = cloneUpstreams(m.cfg.Upstreams)
 	next.APIKeys = cloneAPIKeys(m.cfg.APIKeys)
 	next.Proxies = cloneProxies(m.cfg.Proxies)
+	next.Combos = cloneCombos(m.cfg.Combos)
 	fn(&next)
 	next.Server.Admin.Enabled = true
 	next.Server.Admin.Path = NormalizeAdminPath(next.Server.Admin.Path)
@@ -453,17 +541,17 @@ func (m *Manager) Watch(interval time.Duration) {
 				}
 				last = st.ModTime()
 				cfg := *Default()
-				b, _, err := readConfig(m.path, &cfg)
+				_, _, err = readConfig(m.path, &cfg)
 				if err != nil {
 					log.Printf("[config] reload rejected: %v", err)
 					return
 				}
-				if err := migrateHitchanceScheduler(b, &cfg.Hitchance); err != nil {
+				if err := cfg.Routing.Validate(); err != nil {
+					log.Printf("[config] routing reload rejected: %v", err)
 					return
 				}
-				cfg.Hitchance.RetryCycles = 0
-				if err := cfg.Hitchance.Validate(); err != nil {
-					log.Printf("[config] hitchance reload rejected: %v", err)
+				if err := cfg.Models.Validate(); err != nil {
+					log.Printf("[config] models reload rejected: %v", err)
 					return
 				}
 				cfg.Server.Admin.Enabled = true
@@ -471,12 +559,6 @@ func (m *Manager) Watch(interval time.Duration) {
 				normalizeModelDiscovery(&cfg.ModelDiscovery)
 				normalizeTierPricing(&cfg.TierPricing)
 				normalizeUpstreams(&cfg)
-				if m.validateLogging != nil && cfg.LoggingEnabled {
-					if err := m.validateLogging(true); err != nil {
-						log.Printf("[config] logging reload rejected: %v", err)
-						return
-					}
-				}
 				m.cfg = &cfg
 				m.active.Store(&cfg)
 				m.lastWritten = nil // the file no longer matches our last write
@@ -496,30 +578,14 @@ func normalizeUpstreams(cfg *Config) {
 		if cleaned := NormalizeBaseURL(up.BaseURL); cleaned != up.BaseURL {
 			up.BaseURL = cleaned
 		}
-		if up.Health != nil && up.Health.Identity != up.HitchanceIdentity() {
+		if up.Health != nil && up.Health.Identity != up.RoutingIdentity() {
 			up.Health = nil
 		}
-		for target, state := range up.HitchanceState {
-			if state.Identity != "" && state.Identity != up.HitchanceIdentity() {
-				delete(up.HitchanceState, target)
-			}
-		}
 		up.APIKeys = NormalizeAPIKeys(up.APIKeys)
-		// Older versions disabled an upstream after auto-deleting its last
-		// invalid key. Remove those exhausted records on load as well.
-		if len(up.APIKeys) == 0 && !up.Enabled && (up.AuthMode == "" || up.AuthMode == "swap") {
-			deletedLastKey := false
-			for target, state := range up.HitchanceState {
-				if strings.HasPrefix(target, "key:") && state.Action == "delete" {
-					deletedLastKey = true
-					break
-				}
-			}
-			if deletedLastKey {
-				continue
-			}
-		}
 		up.Models, up.ModelAliases = modelalias.Normalize(up.Models, up.ModelAliases)
+		if up.Health != nil && up.Health.KeyResponses != nil {
+			up.Health.KeyResponses = PruneKeyResponses(up, up.Health.KeyResponses, time.Now())
+		}
 		kept = append(kept, up)
 	}
 	cfg.Upstreams = kept
@@ -545,13 +611,9 @@ func cloneUpstreams(in []*Upstream) []*Upstream {
 				value := *health.LastFailureAt
 				health.LastFailureAt = &value
 			}
+			health.ModelPerformance = cloneModelPerformance(health.ModelPerformance)
+			health.KeyResponses = CloneKeyResponses(health.KeyResponses)
 			cp.Health = &health
-		}
-		if up.HitchanceState != nil {
-			cp.HitchanceState = make(map[string]hitchance.State, len(up.HitchanceState))
-			for k, v := range up.HitchanceState {
-				cp.HitchanceState[k] = v
-			}
 		}
 		cp.APIKeys = append([]string(nil), up.APIKeys...)
 		cp.Models = append([]string(nil), up.Models...)
@@ -577,6 +639,10 @@ func cloneAPIKeys(in []*APIKey) []*APIKey {
 		copy := *key
 		copy.AllowedModels = append([]string(nil), key.AllowedModels...)
 		copy.BlockedModels = append([]string(nil), key.BlockedModels...)
+		if key.Permissions != nil {
+			perms := *key.Permissions
+			copy.Permissions = &perms
+		}
 		out[i] = &copy
 	}
 	return out
@@ -608,6 +674,7 @@ func CloneModelAliases(in map[string][]string) map[string][]string {
 }
 
 func normalizeModelDiscovery(cfg *ModelDiscoveryCfg) {
+	cfg.Parallelism = cfg.Workers()
 	if cfg.RefreshIntervalMinutes <= 0 {
 		cfg.RefreshIntervalMinutes = 60
 	}
@@ -615,11 +682,24 @@ func normalizeModelDiscovery(cfg *ModelDiscoveryCfg) {
 	cfg.AutoFixProblems = true
 }
 
-// normalizeTierPricing keeps the refresh cadence inside a polite band: the
-// catalogs are public and free, but they are someone else's service.
+// normalizeTierPricing keeps the refresh cadence inside a polite band and
+// cleans configured source URLs.
 func normalizeTierPricing(cfg *TierPricingCfg) {
 	if cfg.RefreshIntervalMinutes < 15 {
 		cfg.RefreshIntervalMinutes = 60
+	}
+	if len(cfg.Sources) > 0 {
+		seen := make(map[string]bool, len(cfg.Sources))
+		cleaned := make([]string, 0, len(cfg.Sources))
+		for _, src := range cfg.Sources {
+			src = strings.TrimSpace(src)
+			if src == "" || seen[src] {
+				continue
+			}
+			seen[src] = true
+			cleaned = append(cleaned, src)
+		}
+		cfg.Sources = cleaned
 	}
 }
 
@@ -640,17 +720,4 @@ func NormalizeAdminPath(value string) string {
 		return "/"
 	}
 	return value
-}
-
-func jsonFieldPresent(data []byte, object, field string) bool {
-	var root map[string]json.RawMessage
-	if json.Unmarshal(data, &root) != nil {
-		return false
-	}
-	var child map[string]json.RawMessage
-	if json.Unmarshal(root[object], &child) != nil {
-		return false
-	}
-	_, ok := child[field]
-	return ok
 }

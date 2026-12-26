@@ -15,6 +15,7 @@ func TestReasoningBackfillNeeded(t *testing.T) {
 	yes := []string{
 		`{"error":{"message":"The reasoning_content in the thinking mode must be passed back to the API.","type":"invalid_request_error"}}`,
 		`{"error":{"message":"reasoning_content must be passed back"}}`,
+		"{\"error\":{\"message\":\"Missing `reasoning_content` field in the assistant message at message index 2\"}}",
 	}
 	for _, body := range yes {
 		if !reasoningBackfillNeeded([]byte(body)) {
@@ -26,6 +27,7 @@ func TestReasoningBackfillNeeded(t *testing.T) {
 		`{"error":{"message":"model not found"}}`,
 		``,
 		`{"error":{"message":"your key is invalid"}}`,
+		`{"error":{"message":"reasoning_content is unsupported in this request"}}`,
 	}
 	for _, body := range no {
 		if reasoningBackfillNeeded([]byte(body)) {
@@ -98,9 +100,9 @@ func TestReasoningContentBackfillBridgesThinkingProviders(t *testing.T) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		rc := ""
-		for i := len(body.Messages) - 1; i >= 0; i-- {
-			if body.Messages[i].Role == "assistant" {
-				rc = body.Messages[i].ReasoningContent
+		for _, message := range body.Messages {
+			if message.Role == "assistant" && message.ReasoningContent != "" {
+				rc = message.ReasoningContent
 				break
 			}
 		}

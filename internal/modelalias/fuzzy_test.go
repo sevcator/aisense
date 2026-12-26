@@ -32,6 +32,26 @@ func TestFuzzyMatch(t *testing.T) {
 	}
 }
 
+func TestFuzzyMatchAtConfiguredPercentageAndKnownWrapper(t *testing.T) {
+	const requested = "deepseek-v4-flash"
+	const typo = "deepseak-v4-flash"
+	if _, ok := FuzzyMatch([]string{typo}, requested); ok {
+		t.Fatal("default threshold accepted a match below 95%")
+	}
+	if got, ok := FuzzyMatchAtPercent([]string{typo}, requested, 90); !ok || got != typo {
+		t.Fatalf("90%% match = %q, %v", got, ok)
+	}
+	if got, ok := FuzzyMatchAtPercent([]string{"0g-" + requested}, requested, 100); !ok || got != "0g-"+requested {
+		t.Fatalf("known 0g wrapper did not match: %q, %v", got, ok)
+	}
+	if _, ok := FuzzyMatchAtPercent([]string{"deepseek-v5-flash"}, requested, 90); ok {
+		t.Fatal("configured threshold ignored a model-version difference")
+	}
+	if _, ok := FuzzyMatchAtPercent([]string{"0g-auto"}, "autp", 90); ok {
+		t.Fatal("known wrapper made a meta model eligible for fuzzy routing")
+	}
+}
+
 func TestFuzzyMatchAmbiguityAndNoListingMerge(t *testing.T) {
 	a, b := "abcdefghijklmnopqrsa", "abcdefghijklmnopqrsb"
 	if _, ok := FuzzyMatch([]string{a, b}, "abcdefghijklmnopqrsx"); ok {

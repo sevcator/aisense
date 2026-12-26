@@ -6,48 +6,72 @@ import (
 	"strings"
 )
 
-// Built-in price-tier router names. A request for "best" walks the most
-// premium models advertised across the enabled catalog; "shit" walks the
-// cheapest ones. Like combos, the walk falls through to the next model as
+// Built-in auto-model router names. A request for "auto-best" walks the
+// highest-performing models advertised across the enabled catalog; "auto-cheap"
+// walks the most cost-effective models first; "free" walks all free models
+// advertised across the enabled catalog.
+// Like combos, the walk falls through to the next model as
 // soon as no upstream can serve the current one. Unlike combos, the list is
 // computed live from the catalog, so newly imported models join
 // automatically.
 const (
-	TierBest = "best"
-	TierShit = "shit"
+	TierBest  = "auto-best"
+	TierCheap = "auto-cheap"
+	TierFree  = "free"
 )
 
-// MaxTierCandidates bounds the fallback walk behind a tier name: premium and
-// budget clusters are ranked tightly, so a handful of steps already covers
-// every meaningful price class.
+// MaxTierCandidates bounds catalog samples. Runtime tier routing uses the
+// complete ranking so unavailable samples cannot hide working models.
 const MaxTierCandidates = 8
 
-// IsTierName reports whether name is one of the built-in price-tier router
+// IsTierName reports whether name is one of the built-in auto-model router
 // names. Tier names are reserved: they cannot be used for combos and are
 // resolved before any concrete model family lookup.
 func IsTierName(name string) bool {
 	base := strings.ToLower(strings.TrimSpace(BaseName(name)))
-	return base == TierBest || base == TierShit
+	return base == TierBest || base == TierCheap || base == TierFree
 }
 
-// TierName returns the normalized tier name ("best" or "shit") and whether
-// the requested name is a tier at all.
+// TierName returns the normalized tier name ("auto-best", "auto-cheap", or
+// "free") and whether the requested name is a tier at all.
 func TierName(name string) (string, bool) {
 	base := strings.ToLower(strings.TrimSpace(BaseName(name)))
 	switch base {
-	case TierBest, TierShit:
+	case TierBest, TierCheap, TierFree:
 		return base, true
 	}
 	return "", false
 }
 
-// junkNames are placeholder model names: "free"-style aliases that stand for
-// "whatever the provider feels like" rather than a concrete model. They are
-// hidden from client-facing lists, never enter tier pools, and explicit
-// requests answer 404. The set is deliberately narrow — a name only lands
-// here when it cannot plausibly identify a real model.
+// IsFreeModelName reports whether a raw or display model name carries an
+// explicit free-tier marker (such as OpenRouter ":free", "-free", "_free",
+// "(free)", or "free-" prefix) on a real model name.
+func IsFreeModelName(name string) bool {
+	raw := strings.ToLower(strings.TrimSpace(name))
+	if raw == "" || IsTierName(raw) || IsJunkName(raw) {
+		return false
+	}
+	if strings.HasSuffix(raw, ":free") || strings.Contains(raw, ":free-") || strings.Contains(raw, "(free)") {
+		return true
+	}
+	base := strings.ToLower(strings.TrimSpace(BaseName(raw)))
+	if base == "" || base == TierFree {
+		return false
+	}
+	if strings.HasPrefix(base, "free-") || strings.HasPrefix(base, "free_") ||
+		strings.HasSuffix(base, "-free") || strings.HasSuffix(base, "_free") ||
+		strings.HasSuffix(base, ":free") ||
+		strings.Contains(base, "-free-") || strings.Contains(base, "_free_") {
+		return true
+	}
+	return false
+}
+
+// junkNames are placeholder model names that stand for "whatever the provider
+// feels like" rather than a concrete model. They are hidden from client-facing
+// lists, never enter tier pools, and explicit requests answer 404.
 var junkNames = map[string]bool{
-	"free": true, "free-model": true, "free-tier": true, "freetier": true,
+	"free-model": true, "free-tier": true, "freetier": true,
 	"unknown": true, "placeholder": true, "undefined": true,
 	"sample": true, "demo": true, "dummy": true, "test": true, "sandbox": true,
 }
@@ -96,12 +120,18 @@ var nonChatMarkers = []string{
 	"image", "img2", "video", "diffusion", "sdxl", "flux",
 	"dall-e", "dalle", "photo", "tts", "asr", "speech", "voice",
 	"audio", "whisper", "transcri", "moderat", "reranker",
+	"nemoguard", "safety-guard", "llama-guard", "prompt-guard",
+	"content-safety", "safeguard", "ocr",
 }
 
 // IsChatModel reports whether name looks like a chat/completion model rather
 // than an embedding, image, video or audio model.
 func IsChatModel(name string) bool {
 	base := strings.ToLower(strings.TrimSpace(BaseName(name)))
+	// DiffusionGemma produces chat completions despite the modality keyword.
+	if strings.HasPrefix(base, "diffusiongemma-") {
+		return true
+	}
 	for _, marker := range nonChatMarkers {
 		if strings.Contains(base, marker) {
 			return false
@@ -114,7 +144,7 @@ func IsChatModel(name string) bool {
 // by the tier router: a real (non-meta, non-junk) chat model.
 func SelectableModel(name string) bool {
 	base := strings.ToLower(strings.TrimSpace(BaseName(name)))
-	return base != "" && base != "*" && !IsMetaName(base) && !IsJunkName(base) && IsChatModel(base)
+	return base != "" && base != "*" && !IsMetaName(base) && !IsTierName(base) && !IsJunkName(base) && IsChatModel(base)
 }
 
 // ---------------------------------------------------------------------------
@@ -228,11 +258,18 @@ func versionScore(major, minor string) float64 {
 	return value
 }
 
-// TierCandidates ranks every selectable chat model and returns the ordered
-// walk for a tier: most premium first for "best", cheapest first for "shit".
-// Duplicate families collapse to one entry, and the walk is capped.
+// TierCandidates returns a bounded sample of the complete tier ranking.
 func TierCandidates(models []string, tier string) []string {
-	desc := tier == TierBest
+	out := RankTierCandidates(models, tier)
+	return out[:min(len(out), MaxTierCandidates)]
+}
+
+// RankTierCandidates ranks all selectable chat families:
+// - "auto-best": highest-performing / most capable first
+// - "auto-cheap": most cost-effective / cheapest first
+// - "free": all free models, best to worst
+func RankTierCandidates(models []string, tier string) []string {
+	desc := tier == TierBest || tier == TierFree
 	type entry struct {
 		name  string
 		score float64
@@ -241,6 +278,9 @@ func TierCandidates(models []string, tier string) []string {
 	var entries []entry
 	for _, model := range models {
 		if !SelectableModel(model) {
+			continue
+		}
+		if tier == TierFree && !IsFreeModelName(model) {
 			continue
 		}
 		name := DisplayName(model)
@@ -263,9 +303,6 @@ func TierCandidates(models []string, tier string) []string {
 		}
 		return entries[i].name < entries[j].name
 	})
-	if len(entries) > MaxTierCandidates {
-		entries = entries[:MaxTierCandidates]
-	}
 	out := make([]string, 0, len(entries))
 	for _, e := range entries {
 		out = append(out, e.name)

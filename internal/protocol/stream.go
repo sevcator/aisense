@@ -174,6 +174,16 @@ func (s *Stream) Feed(frame []byte) ([]byte, error) {
 				s.tools[i] = s.next
 				s.next++
 				return s.chunk(object{"tool_calls": []any{object{"index": s.tools[i], "id": c["id"], "type": "function", "function": object{"name": c["name"], "arguments": ""}}}}, nil, nil), nil
+			case "thinking":
+				if err := fields(c, "type thinking signature"); err != nil {
+					return nil, err
+				}
+				s.blocks[i] = "thinking"
+				delta := object{"reasoning_content": str(c["thinking"])}
+				if c["signature"] != nil {
+					delta["reasoning_signature"] = c["signature"]
+				}
+				return s.chunk(delta, nil, nil), nil
 			default:
 				return nil, unsupported("stream block " + str(c["type"]))
 			}
@@ -192,6 +202,18 @@ func (s *Stream) Feed(frame []byte) ([]byte, error) {
 				}
 				s.args[i] = s.args[i] || str(d["partial_json"]) != ""
 				return s.chunk(object{"tool_calls": []any{object{"index": s.tools[i], "function": object{"arguments": d["partial_json"]}}}}, nil, nil), nil
+			}
+			if d["type"] == "thinking_delta" && s.blocks[i] == "thinking" {
+				if err := fields(d, "type thinking"); err != nil {
+					return nil, err
+				}
+				return s.chunk(object{"reasoning_content": d["thinking"]}, nil, nil), nil
+			}
+			if d["type"] == "signature_delta" && s.blocks[i] == "thinking" {
+				if err := fields(d, "type signature"); err != nil {
+					return nil, err
+				}
+				return s.chunk(object{"reasoning_signature": d["signature"]}, nil, nil), nil
 			}
 			return nil, unsupported("stream delta " + str(d["type"]))
 		case "content_block_stop":

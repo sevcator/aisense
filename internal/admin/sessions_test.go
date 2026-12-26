@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -13,7 +12,6 @@ import (
 	"time"
 
 	"aisense/internal/config"
-	"aisense/internal/debuglog"
 )
 
 func authRequest(s *Server, method, path, body string, cookie *http.Cookie) *httptest.ResponseRecorder {
@@ -97,6 +95,10 @@ func TestLoginValidationAndTLS(t *testing.T) {
 			t.Fatalf("validation: %d", w.Code)
 		}
 	}
+	// The failed-password case above (tc.status 401) must not throttle the
+	// legitimate login below: this loop tests input validation, not the
+	// login-throttle feature itself.
+	s.authFailures = 0
 	r := httptest.NewRequest("POST", "https://example.com/admin/api/login", strings.NewReader(`{"username":"admin","password":"correct-horse"}`))
 	r.TLS = &tls.ConnectionState{}
 	r.Header.Set("Origin", "https://example.com")
@@ -114,6 +116,7 @@ func TestTOTPLifecycleAndReplay(t *testing.T) {
 	if w := authRequest(s, "POST", "/admin/api/2fa/setup", `{"password":"wrong"}`, c); w.Code != 403 {
 		t.Fatal("setup without password")
 	}
+	s.authFailures = 0 // the deliberate failure above must not throttle the real setup call below
 	w := authRequest(s, "POST", "/admin/api/2fa/setup", `{"password":"correct-horse"}`, c)
 	var setup struct{ Secret, URL string }
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &setup) != nil || setup.Secret == "" || !strings.HasPrefix(setup.URL, "otpauth://totp/") {
@@ -123,6 +126,7 @@ func TestTOTPLifecycleAndReplay(t *testing.T) {
 	if w := authRequest(s, "POST", "/admin/api/2fa/enable", `{"code":"123456"}`, other); w.Code != 400 {
 		t.Fatal("pending setup shared")
 	}
+	s.authFailures = 0 // deliberate failure above must not throttle the real enable call below
 	now := time.Now()
 	// Enable with the previous window, leaving the current code available for login.
 	previous := TOTPCode(setup.Secret, now.Add(-30*time.Second))
@@ -143,11 +147,13 @@ func TestTOTPLifecycleAndReplay(t *testing.T) {
 	if w := authRequest(s, "POST", "/admin/api/login", `{"username":"admin","password":"correct-horse","code":"`+previous+`"}`, nil); w.Code != 401 {
 		t.Fatal("enable code replayed")
 	}
+	s.authFailures = 0 // deliberate replay failure above must not throttle the real login below
 	code := TOTPCode(setup.Secret, now)
 	c = loginCookie(t, s, code)
 	if w := authRequest(s, "POST", "/admin/api/login", `{"username":"admin","password":"correct-horse","code":"`+code+`"}`, nil); w.Code != 401 {
 		t.Fatal("login code replayed")
 	}
+	s.authFailures = 0 // deliberate replay failure above must not throttle later calls in this test
 	if w := authRequest(s, "GET", "/admin/api/state", "", c); strings.Contains(w.Body.String(), setup.Secret) || strings.Contains(w.Body.String(), "totp_last_counter") {
 		t.Fatal("state leaks TOTP")
 	}
@@ -158,9 +164,11 @@ func TestTOTPLifecycleAndReplay(t *testing.T) {
 	if w := authRequest(s, "POST", "/admin/api/2fa/disable", `{"password":"wrong","code":"`+future+`"}`, c); w.Code != 403 {
 		t.Fatal("disable password not checked")
 	}
+	s.authFailures = 0 // deliberate failure above must not throttle the next deliberate-failure check
 	if w := authRequest(s, "POST", "/admin/api/2fa/disable", `{"password":"correct-horse","code":"`+code+`"}`, c); w.Code != 400 {
 		t.Fatal("disable replay accepted")
 	}
+	s.authFailures = 0 // deliberate replay failure above must not throttle the real disable below
 	w = authRequest(s, "POST", "/admin/api/2fa/disable", `{"password":"correct-horse","code":"`+future+`"}`, c)
 	if w.Code != 200 || cfg.Get().Server.Admin.TOTPSecret != "" {
 		t.Fatalf("disable: %d %s", w.Code, w.Body.String())
@@ -210,6 +218,7 @@ func TestPendingExpiryAndBoundedMaps(t *testing.T) {
 	if w := authRequest(s, "POST", "/admin/api/2fa/enable", `{"code":"`+code+`"}`, c); w.Code != 400 {
 		t.Fatal("expired setup accepted")
 	}
+	s.authFailures = 0 // deliberate failure above must not throttle the real login below
 	for i := 0; i < authMapLimit; i++ {
 		s.sessions[string(rune(i))] = &adminSession{binding: v.binding, expires: time.Now().Add(time.Hour)}
 	}
@@ -265,35 +274,49 @@ func TestTOTPReplayAtomicAndPersisted(t *testing.T) {
 	}
 }
 
-func TestAuthDataExcludedFromRawDebug(t *testing.T) {
-	s, _ := testServer(t)
-	path := filepath.Join(t.TempDir(), "debug.log")
-	trace, err := debuglog.NewRaw(path, 1<<20, 2)
+func TestSessionPersistsAcrossRestartAndAllowsForwardedHTTPS(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	cfg, err := config.Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.Debug = trace
-	t.Cleanup(func() { trace.Close() })
-	c := loginCookie(t, s, "")
-	w := authRequest(s, "POST", "/admin/api/2fa/setup", `{"password":"correct-horse"}`, c)
-	var setup struct{ Secret string }
-	if err := json.Unmarshal(w.Body.Bytes(), &setup); err != nil || setup.Secret == "" {
-		t.Fatal("setup failed")
-	}
-	authRequest(s, "POST", "/admin/api/debug/event", `{"type":"ui.input","password":"debug-secret-marker"}`, c)
-	authRequest(s, "POST", "/admin/api/settings", `{"password":"settings-secret-marker"}`, c)
-	authRequest(s, "GET", "/admin/api/state", "", c)
-	authRequest(s, "GET", "/?password=query-secret-marker", "", c)
-	if err := trace.Close(); err != nil {
+	if err := cfg.Update(func(c *config.Config) error {
+		c.Server.Admin.Username, c.Server.Admin.Password = "admin", "correct-horse"
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(path)
+
+	s1 := &Server{Cfg: cfg, UI: []byte("<html>panel</html>"), Login: []byte("<html>login</html>")}
+	c := loginCookie(t, s1, "")
+
+	// Simulate gateway restart with a brand new Server instance reading the same config directory.
+	reloaded, err := config.Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, secret := range []string{"correct-horse", c.Value, setup.Secret, "debug-secret-marker", "settings-secret-marker", "query-secret-marker"} {
-		if strings.Contains(string(data), secret) {
-			t.Fatalf("debug leaked %q", secret)
-		}
+	s2 := &Server{Cfg: reloaded, UI: []byte("<html>panel</html>"), Login: []byte("<html>login</html>")}
+	if w := authRequest(s2, "GET", "/admin/api/state", "", c); w.Code != 200 {
+		t.Fatalf("expected session to stay authorized after restart, got %d %s", w.Code, w.Body.String())
+	}
+
+	// Same-origin checks must work behind an HTTPS reverse proxy without breaking cross-origin rejection.
+	rProxy := httptest.NewRequest("POST", "/admin/api/logout", nil)
+	rProxy.Host = "10.10.10.95:1000"
+	rProxy.Header.Set("X-Aisense-Request", "1")
+	rProxy.Header.Set("X-Forwarded-Proto", "https")
+	rProxy.Header.Set("X-Forwarded-Host", "panel.example.com")
+	rProxy.Header.Set("Origin", "https://panel.example.com")
+	rProxy.AddCookie(c)
+	wProxy := httptest.NewRecorder()
+	s2.Handle(wProxy, rProxy)
+	if wProxy.Code != 200 {
+		t.Fatalf("expected proxied HTTPS same-origin logout to succeed, got %d %s", wProxy.Code, wProxy.Body.String())
+	}
+
+	// Logout on restarted server also revokes persisted session across another restart.
+	s3 := &Server{Cfg: reloaded, UI: []byte("<html>panel</html>"), Login: []byte("<html>login</html>")}
+	if w := authRequest(s3, "GET", "/admin/api/state", "", c); w.Code != 401 {
+		t.Fatalf("expected logged-out persisted session to be revoked across restart, got %d", w.Code)
 	}
 }

@@ -94,8 +94,8 @@ func TestBatchResponsesEveryRawModelEveryKeyAndTransactionalEdits(t *testing.T) 
 		}
 		raw, _ := body["model"].(string)
 		messages, _ := body["messages"].([]any)
-		if len(messages) != 1 || messages[0].(map[string]any)["content"] != "hi" {
-			t.Errorf("not hi: %#v", body)
+		if len(messages) != 1 || !strings.HasPrefix(messages[0].(map[string]any)["content"].(string), "Reply with exactly this string and nothing else: probe-") || body["tools"] != nil {
+			t.Errorf("not a response-only challenge: %#v", body)
 		}
 		mu.Lock()
 		if seen[key] == nil {
@@ -113,7 +113,7 @@ func TestBatchResponsesEveryRawModelEveryKeyAndTransactionalEdits(t *testing.T) 
 			_, _ = io.WriteString(w, `{"error":{"code":"model_not_found","message":"retired"}}`)
 			return
 		}
-		_, _ = io.WriteString(w, `{"object":"chat.completion","choices":[{"message":{"content":"hello"}}]}`)
+		batchModelReply(w, body, protocol.Chat)
 	}))
 	defer api.Close()
 	s, cfg := testServer(t)
@@ -188,7 +188,7 @@ func TestBatchAllFailedRemovesUpstreamButUnknownAndSkippedNeverDo(t *testing.T) 
 					return
 				}
 				if scenario == "second-success" && calls == 2 {
-					_, _ = io.WriteString(w, `{"object":"chat.completion","choices":[{"message":{"content":"hi"}}]}`)
+					batchModelReply(w, body, protocol.Chat)
 					return
 				}
 				w.WriteHeader(400)
@@ -268,7 +268,7 @@ func TestCatalogAndResponseClassifiersConservative(t *testing.T) {
 		send := func(context.Context, string, []byte) (*http.Response, error) {
 			return &http.Response{StatusCode: 400, Body: io.NopCloser(strings.NewReader(`{"error":{"code":"` + tc.code + `"}}`))}, nil
 		}
-		if got, _ := testModelResponse(context.Background(), send, protocol.Chat, "opaque-model-name"); got != tc.want {
+		if got, _ := testModelResponse(context.Background(), send, protocol.Chat, "opaque-model-name", testOnlyResponse); got != tc.want {
 			t.Fatalf("%s: %s", tc.code, got)
 		}
 	}
@@ -288,16 +288,18 @@ func TestCatalogAndResponseClassifiersConservative(t *testing.T) {
 	}
 	for _, err := range []error{context.DeadlineExceeded, context.Canceled, errors.New("connection reset")} {
 		send := func(context.Context, string, []byte) (*http.Response, error) { return nil, err }
-		if got, _ := testModelResponse(context.Background(), send, protocol.Chat, "gpt-test"); got != "unknown" {
+		if got, _ := testModelResponse(context.Background(), send, protocol.Chat, "gpt-test", testOnlyResponse); got != "unknown" {
 			t.Fatal(got)
 		}
 	}
-	for _, message := range []string{"does not exist or you do not have access", "permission denied", "temporarily unavailable", "quota exhausted", "authentication required"} {
+	// OpenAI's own model_not_found wording is explicit; permission, transient,
+	// quota and authentication wording keeps the route.
+	for message, want := range map[string]string{"does not exist or you do not have access": "invalid", "permission denied": "unknown", "temporarily unavailable": "unknown", "quota exhausted": stateLimited, "authentication required": "unknown"} {
 		send := func(context.Context, string, []byte) (*http.Response, error) {
 			return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader(`{"error":{"code":"model_not_found","message":"` + message + `"}}`))}, nil
 		}
-		if got, _ := testModelResponse(context.Background(), send, protocol.Chat, "gpt-test"); got != "unknown" {
-			t.Fatal(message)
+		if got, _ := testModelResponse(context.Background(), send, protocol.Chat, "gpt-test", testOnlyResponse); got != want {
+			t.Fatalf("%s: got %s, want %s", message, got, want)
 		}
 	}
 }
@@ -316,7 +318,7 @@ func TestBatchCommitCancellationAndConcurrentEdits(t *testing.T) {
 	outcomes := []upstreamTestOutcome{{up: snapshot.Upstreams[0], invalid: true}}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := s.commitUpstreamTests(ctx, snapshot, in, outcomes); err == nil || cfg.Get() != snapshot {
+	if _, _, err := s.commitUpstreamTests(ctx, snapshot, in, outcomes); err == nil || cfg.Get() != snapshot {
 		t.Fatal("cancelled plan committed")
 	}
 	if err := cfg.Update(func(c *config.Config) error {
@@ -325,15 +327,18 @@ func TestBatchCommitCancellationAndConcurrentEdits(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.commitUpstreamTests(context.Background(), snapshot, in, outcomes); err == nil || len(cfg.Get().Upstreams[0].APIKeys) != 2 {
-		t.Fatal("concurrent key edit lost")
+	// A concurrent credential edit makes this upstream's plan stale: it is
+	// reported as a conflict and skipped, without failing the whole commit.
+	changed, conflicts, err := s.commitUpstreamTests(context.Background(), snapshot, in, outcomes)
+	if err != nil || changed != 0 || len(conflicts) != 1 || conflicts[0]["id"] != "up" || len(cfg.Get().Upstreams) != 1 || len(cfg.Get().Upstreams[0].APIKeys) != 2 {
+		t.Fatalf("concurrent key edit lost or not reported: changed=%d conflicts=%v err=%v", changed, conflicts, err)
 	}
 	snapshot = cfg.Get()
 	outcomes[0].up = snapshot.Upstreams[0]
 	if err := cfg.Update(func(c *config.Config) error { c.Server.Admin.Username = "changed-admin"; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.commitUpstreamTests(context.Background(), snapshot, in, outcomes); err != nil {
+	if _, _, err := s.commitUpstreamTests(context.Background(), snapshot, in, outcomes); err != nil {
 		t.Fatal(err)
 	}
 	if len(cfg.Get().Upstreams) != 0 || cfg.Get().Server.Admin.Username != "changed-admin" {
@@ -388,10 +393,10 @@ func TestBatchResponseConversionAndDualProtocolRecovery(t *testing.T) {
 			}
 			messageCalls++
 			encoded, _ := json.Marshal(body["messages"])
-			if !strings.Contains(string(encoded), `"hi"`) || body["max_tokens"] != float64(16) {
+			if !strings.Contains(string(encoded), "Reply with exactly this string and nothing else: probe-") || body["max_tokens"] != float64(2048) {
 				t.Errorf("wrong converted request: %s", encoded)
 			}
-			_, _ = io.WriteString(w, `{"type":"message","content":[{"type":"text","text":"hello"}]}`)
+			batchModelReply(w, body, protocol.Messages)
 		}))
 		if err := cfg.Update(func(c *config.Config) error {
 			c.Upstreams = []*config.Upstream{{ID: "up", Enabled: true, BaseURL: api.URL, APIKeys: []string{"secret"}, Models: []string{"claude-test"}, KeyBlockedModels: map[string][]string{config.KeyFingerprint("secret"): {"claude-test"}}}}
@@ -552,6 +557,10 @@ func TestBatchDiagnosticEvidenceAndSafety(t *testing.T) {
 					if batchProbe(w, r, body) {
 						return
 					}
+					if tc.name == "response" {
+						batchModelReply(w, body, protocol.Chat)
+						return
+					}
 				}
 				w.WriteHeader(tc.status)
 				io.WriteString(w, tc.body)
@@ -577,7 +586,11 @@ func TestBatchDiagnosticEvidenceAndSafety(t *testing.T) {
 				t.Fatalf("invalid batch result: %d", w.Code)
 			}
 			r := result.Results[0]
-			if r.Valid != tc.want || r.Requests < 3 || len(r.Diagnostics) < 3 || cfg.Get() != before {
+			minimum := 3
+			if tc.name == "rate" {
+				minimum = 1
+			}
+			if r.Valid != tc.want || r.Requests < minimum || len(r.Diagnostics) < 3 || cfg.Get() != before {
 				t.Fatalf("unexpected result: %s", w.Body.String())
 			}
 			for _, secret := range []string{"secret-provider-text", "secret-key", "secret-query", "private-route", api.URL} {
@@ -716,7 +729,7 @@ func TestBatchPositiveEvidencePreventsOutageStop(t *testing.T) {
 			w.WriteHeader(502)
 			return
 		}
-		_, _ = io.WriteString(w, `{"object":"chat.completion","choices":[{"message":{"content":"hi"}}]}`)
+		batchModelReply(w, body, protocol.Chat)
 	}))
 	defer api.Close()
 	s, cfg := testServer(t)
@@ -757,7 +770,7 @@ func TestBatchCannedGatewayResponseRemoved(t *testing.T) {
 		if batchProbe(w, r, body) {
 			return
 		}
-		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"[9router Gateway Response via model 'fake-model']:\nSuccessfully processed prompt: 'hi'\n(Gateway status: Operational | Model: fake-model)"}}]}`)
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"[9router Gateway Response via model 'fake-model']:\nSuccessfully processed prompt: 'hi'\n(Gateway status: Operational | Model: fake-model)"},"finish_reason":"stop"}]}`)
 	}))
 	defer api.Close()
 	s, cfg := testServer(t)

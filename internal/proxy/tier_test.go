@@ -43,7 +43,14 @@ func tierGateway(t *testing.T, baseURL string, models []string) *Proxy {
 		t.Fatal(err)
 	}
 	if err := manager.Update(func(c *config.Config) error {
-		c.Hitchance.RetryCycles = 1
+		// Synthetic names in ordering/transport fixtures are not agent profiles.
+		// Admission-policy tests explicitly turn the strict filter back on.
+		filter := false
+		c.Models.TierAgentFilter = &filter
+
+		// Existing fixtures exercise the retained cached-first compatibility
+		// policy; measured-first/default-policy tests opt into the new strategy.
+
 		c.APIKeys = []*config.APIKey{{ID: "client", Key: "gateway", Enabled: true}}
 		c.Upstreams = []*config.Upstream{{
 			ID: "up", Enabled: true, Priority: 1, Type: "openai",
@@ -79,7 +86,7 @@ func TestBestAndShitTiersRouteByPriceHeuristic(t *testing.T) {
 	}
 	p := tierGateway(t, up.URL, models)
 
-	res := tierRequest(p, "best")
+	res := tierRequest(p, "auto-best")
 	if res.Code != http.StatusOK {
 		t.Fatalf("best status = %d body=%s", res.Code, res.Body.String())
 	}
@@ -90,7 +97,10 @@ func TestBestAndShitTiersRouteByPriceHeuristic(t *testing.T) {
 		t.Fatalf("best served %v, want the claude-opus-4.6 family", got)
 	}
 
-	res = tierRequest(p, "shit")
+	// Ranking without history: a warm cache intentionally takes precedence
+	// over the price ranking, even when switching between best and shit.
+	p = tierGateway(t, up.URL, models)
+	res = tierRequest(p, "auto-cheap")
 	if res.Code != http.StatusOK {
 		t.Fatalf("shit status = %d body=%s", res.Code, res.Body.String())
 	}
@@ -124,7 +134,7 @@ func TestTierFallsOverToNextModelWhenFirstUnavailable(t *testing.T) {
 	defer up.Close()
 	p := tierGateway(t, up.URL, []string{"claude-opus-4.6", "gpt-5.6", "glm-5.3-flash"})
 
-	res := tierRequest(p, "best")
+	res := tierRequest(p, "auto-best")
 	if res.Code != http.StatusOK {
 		t.Fatalf("best status = %d body=%s", res.Code, res.Body.String())
 	}
@@ -145,14 +155,22 @@ func TestJunkModelRequestsAnswer404(t *testing.T) {
 	defer up.Close()
 	p := tierGateway(t, up.URL, []string{"free", "free-model", "glm-5.3"})
 
-	for _, model := range []string{"free", "FREE", "free-model", "step-router-v1"} {
+	for _, model := range []string{"free-model", "step-router-v1"} {
 		res := tierRequest(p, model)
 		if res.Code != http.StatusNotFound {
 			t.Fatalf("model %q status = %d, want 404", model, res.Code)
 		}
 	}
+	// "free" is a built-in tier; with no free models configured it answers 503
+	// without forwarding the placeholder "free" name upstream.
+	for _, model := range []string{"free", "FREE"} {
+		res := tierRequest(p, model)
+		if res.Code != http.StatusServiceUnavailable {
+			t.Fatalf("empty free tier %q status = %d, want 503", model, res.Code)
+		}
+	}
 	if got := received(); len(got) != 0 {
-		t.Fatalf("junk models reached the upstream: %v", got)
+		t.Fatalf("junk/empty-tier models reached the upstream: %v", got)
 	}
 	// A real model on the same upstream still routes.
 	if res := tierRequest(p, "glm-5.3"); res.Code != http.StatusOK {
@@ -184,7 +202,7 @@ func TestModelListIncludesTiersAndExcludesJunk(t *testing.T) {
 	for _, item := range body.Data {
 		ids[item.ID] = true
 	}
-	if !ids["best"] || !ids["shit"] {
+	if !ids["auto-best"] || !ids["auto-cheap"] {
 		t.Fatalf("tier names missing from model list: %v", ids)
 	}
 	for _, junk := range []string{"free", "text-embedding-v3"} {
@@ -202,11 +220,54 @@ func TestTierRetrieveEndpoint(t *testing.T) {
 	defer up.Close()
 	p := tierGateway(t, up.URL, []string{"claude-opus-4.6"})
 
-	req := httptest.NewRequest(http.MethodGet, "/v1/models/best", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/models/auto-best", nil)
 	req.Header.Set("Authorization", "Bearer gateway")
 	res := httptest.NewRecorder()
 	p.ServeOpenAI(res, req)
-	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"id":"best"`) {
-		t.Fatalf("retrieve best = %d %s", res.Code, res.Body.String())
+	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"id":"auto-best"`) {
+		t.Fatalf("retrieve auto-best = %d %s", res.Code, res.Body.String())
+	}
+}
+
+func TestFreeTierListsAndRoutesAllFreeModels(t *testing.T) {
+	up, received := tierUpstream(t)
+	defer up.Close()
+	models := []string{"claude-opus-4.6", "deepseek/deepseek-r1:free", "glm-4.5-free"}
+	p := tierGateway(t, up.URL, models)
+
+	// /v1/models advertises auto-best, auto-cheap, and free.
+	listReq := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	listReq.Header.Set("Authorization", "Bearer gateway")
+	listRes := httptest.NewRecorder()
+	p.ServeOpenAI(listRes, listReq)
+	if listRes.Code != http.StatusOK {
+		t.Fatalf("models list = %d", listRes.Code)
+	}
+	var listBody struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(listRes.Body.Bytes(), &listBody); err != nil {
+		t.Fatal(err)
+	}
+	ids := map[string]bool{}
+	for _, item := range listBody.Data {
+		ids[item.ID] = true
+	}
+	for _, tier := range []string{"auto-best", "auto-cheap", "free"} {
+		if !ids[tier] {
+			t.Fatalf("tier %q missing from /v1/models: %v", tier, ids)
+		}
+	}
+
+	// Requesting model "free" routes to a free model, never paid claude-opus-4.6.
+	res := tierRequest(p, "free")
+	if res.Code != http.StatusOK {
+		t.Fatalf("free tier status = %d body=%s", res.Code, res.Body.String())
+	}
+	got := received()
+	if len(got) != 1 || strings.Contains(got[0], "opus") {
+		t.Fatalf("free tier routed to %v, expected a free model", got)
 	}
 }

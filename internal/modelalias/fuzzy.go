@@ -7,6 +7,23 @@ import (
 	"unicode"
 )
 
+const (
+	DefaultTextMatchPercentage = 95
+	MinTextMatchPercentage     = 90
+	MaxTextMatchPercentage     = 100
+)
+
+func ValidTextMatchPercentage(percent int) bool {
+	return percent >= MinTextMatchPercentage && percent <= MaxTextMatchPercentage
+}
+
+func NormalizeTextMatchPercentage(percent int) int {
+	if !ValidTextMatchPercentage(percent) {
+		return DefaultTextMatchPercentage
+	}
+	return percent
+}
+
 // normalizedNames remembers the normalized form of every model name seen.
 // Listing models compares each name with every other one, so without this the
 // same handful of names is re-normalized thousands of times per request.
@@ -40,6 +57,9 @@ func fuzzyNormalize(name string) ([]rune, string) {
 
 func buildFuzzyForm(name string) ([]rune, string) {
 	name = strings.ToLower(BaseName(name))
+	// Some catalog APIs expose the 0g- transport wrapper as part of the model
+	// ID. It is not a distinct model family for fuzzy routing.
+	name = strings.TrimPrefix(name, "0g-")
 	parts := strings.FieldsFunc(name, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) })
 	var normalized, protected strings.Builder
 	firstWord := true
@@ -68,24 +88,42 @@ func buildFuzzyForm(name string) ([]rune, string) {
 	return []rune(strings.TrimSuffix(normalized.String(), "|")), protected.String()
 }
 
-// FuzzyMatch selects a unique best family at >=95% normalized Levenshtein
-// similarity. Routing callers must try known aliases first; presentation may
-// use it without changing the underlying catalog or policy matching.
+func isFuzzyMetaName(name string) bool {
+	if IsMetaName(name) {
+		return true
+	}
+	base := strings.ToLower(BaseName(name))
+	withoutWrapper := strings.TrimPrefix(base, "0g-")
+	return withoutWrapper != base && IsMetaName(withoutWrapper)
+}
+
+// FuzzyMatch selects a unique best family at the default text-match percentage.
+// Routing callers must try known aliases first; presentation may use it without
+// changing the underlying catalog or policy matching.
 // Numeric runs and all words except the leading model name are immutable.
 // This deliberately rejects suffix typos as well as variant substitutions.
 func FuzzyMatch(names []string, requested string) (string, bool) {
+	return FuzzyMatchAtPercent(names, requested, DefaultTextMatchPercentage)
+}
+
+// FuzzyMatchAtPercent selects a unique best family at the configured normalized
+// Levenshtein similarity. Percentages outside the supported range use the
+// default so legacy configuration cannot accidentally disable safety checks.
+func FuzzyMatchAtPercent(names []string, requested string, percent int) (string, bool) {
+	percent = NormalizeTextMatchPercentage(percent)
 	a, guard := fuzzyNormalize(requested)
-	if len(a) == 0 || IsMetaName(requested) {
+	if len(a) == 0 || isFuzzyMetaName(requested) {
 		return "", false
 	}
 	best, bestDistance, bestLength, tied := "", 1, 1, false
 	for _, name := range names {
-		if IsMetaName(name) {
+		if isFuzzyMetaName(name) {
 			continue
 		}
 		b, targetGuard := fuzzyNormalize(name)
 		length := max(len(a), len(b))
-		if guard != targetGuard || 20*abs(len(a)-len(b)) > length {
+		allowance := MaxTextMatchPercentage - percent
+		if guard != targetGuard || MaxTextMatchPercentage*abs(len(a)-len(b)) > allowance*length {
 			continue
 		}
 		row := make([]int, len(b)+1)
@@ -106,7 +144,7 @@ func FuzzyMatch(names []string, requested string) (string, bool) {
 			}
 		}
 		distance := row[len(b)]
-		if 20*distance > length {
+		if MaxTextMatchPercentage*distance > allowance*length {
 			continue
 		}
 		comparison := distance*bestLength - bestDistance*length

@@ -17,12 +17,12 @@ function elements() {
     return target[id] ||= {value:'', checked:false, textContent:'', reportValidity:()=>true};
   }});
 }
-test('settings removes Failover controls and saves only the Hitchance policy', async () => {
+test('settings saves response-routing time limits', async () => {
   assert.doesNotMatch(html, /id="fo-|STATE\.failover|onFoModeChange|<legend>Failover<\/legend>/);
   const els = elements();
-  const policy = {enabled:true, retry_cycles:3, response_start_timeout_seconds:35, upstream_cache_ttl_hours:12, sticky_upstream_ttl_hours:8, invalid_confirmations:1, confirmation_window_seconds:86400, max_cooldown_seconds:86400, cooling_retry_seconds:10, honor_retry_after:true, rules:[]};
-  const ctx = {$:id=>els[id], STATE:{server:{admin:{}}, usage:{}, hitchance:policy, model_discovery:{enabled:false}, auto_models_discovery:true}, renderProxies:()=>{}, refreshState:async()=>{}, toast:()=>{}, renderHitchanceRules:()=>{}};
-  for(const name of ['hcNumberFields', 'loadHitchanceEditor', 'fillHitchance', 'readHitchancePolicy', 'fillSettings']) load(name, ctx);
+  const routing = {response_start_timeout_seconds:35, request_start_timeout_seconds:90, upstream_cache_ttl_hours:12, sticky_upstream_ttl_hours:8, parallel_upstreams:3, parallel_delay_ms:600, remove_invalid_keys:true};
+  const ctx = {$:id=>els[id], STATE:{server:{admin:{}}, usage:{}, routing, model_discovery:{enabled:false}, auto_models_discovery:true}, renderProxies:()=>{}, renderVariantList:()=>{}, getVariantSettings:()=>({}), readTierIgnoredModels:()=>[], refreshState:async()=>{}, toast:()=>{}, toggleProxySettings:()=>{}, setProxyMode:()=>{}, proxyTab:'private', readProxySettings:()=>({})};
+  for(const name of ['routingNumberFields', 'fillRouting', 'readRoutingConfig', 'fillSettings', 'normalizeAdminBasePath']) load(name, ctx);
   ctx.fillSettings();
   let sent;
   ctx.api = async (route, opts) => { assert.equal(route, 'settings'); sent=JSON.parse(opts.body); return {ok:'saved'}; };
@@ -32,11 +32,13 @@ test('settings removes Failover controls and saves only the Hitchance policy', a
   await els['save-settings'].onclick();
   assert.ok(sent, 'settings handler submitted');
   assert.equal('failover' in sent, false);
-  assert.deepEqual(sent.hitchance, policy);
+  assert.deepEqual(sent.routing, routing);
+  els['routing-remove-invalid-keys'].checked = false;
+  assert.equal(ctx.readRoutingConfig().remove_invalid_keys, false, 'cleanup can be disabled');
   // The old auto-discovery switch is folded into the one "refresh model lists" option.
   assert.equal(els['md-enabled'].checked, true);
   assert.equal(sent.model_discovery.enabled, true);
-  assert.equal(sent.auto_models_discovery, false);
+  assert.equal('auto_models_discovery' in sent, false, 'legacy discovery field is omitted');
 });
 
 function upstreamsContext(els) {
@@ -45,10 +47,10 @@ function upstreamsContext(els) {
     $:id=>els[id], STATE:{upstreams:Object.keys(states).map(id=>({id, enabled:id!=='e', base_url:'https://example.invalid', models:['model'], api_keys:['sk-first-key', 'sk-second-key']}))},
     UPSTREAM_HEALTH:Object.fromEntries(Object.entries(states).map(([id,status])=>[id,{id,status,status_reason:'<img src=x onerror=alert(1)>'}])),
     UPSTREAM_HEALTH_ERROR:false, UPSTREAM_HEALTH_LOADING:false, selectedUpstreams:new Set(), UP_OPEN_KEYS:new Set(), UP_OPEN_MODELS:new Set(),
-    getProxyTag:()=>'', maskKeyShort:k=>String(k).slice(0, 9), fmtTime:x=>x, updateUpSelectionUI:()=>{},
+    getProxyTag:()=>'', maskKeyShort:k=>String(k).slice(0, 9), fmtTime:x=>x, updateUpSelectionUI:()=>{}, initUpstreamDrag:()=>{},
     esc:s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
   };
-  for(const name of ['upstreamHealthView', 'fmtTimeLeft', 'hitchanceStateText', 'hitchanceModelsText', 'hitText', 'hitHtml', 'upstreamHitchanceLines', 'upKeysDetail', 'upModelsDetail', 'renderUps']) load(name, ctx);
+  for(const name of ['upProto', 'protoIcon', 'upstreamHealthView', 'fmtTimeLeft', 'upstreamTimingLines', 'upKeysDetail', 'upModelsDetail', 'renderUps']) load(name, ctx);
   return ctx;
 }
 
@@ -68,46 +70,32 @@ test('upstream status labels distinguish eligibility from verified health and es
   assert.equal(ctx.upstreamHealthView(ctx.STATE.upstreams[4]).label,'Disabled');
 });
 
-test('hitchance is shown separately for the API base and for each API key', () => {
-  const els = elements();
-  const ctx = upstreamsContext(els);
-  const soon = new Date(Date.now() + 60000).toISOString();
-  ctx.UPSTREAM_HEALTH.c = {id:'c', status:'degraded',
-    endpoint_state:{action:'demote', category:'transient', rule_id:'server-outage', until:soon},
-    keys:[{index:0}, {index:1, state:{action:'quarantine', category:'invalid_key', rule_id:'invalid-credential', failures:2}, models:{'<m>':{action:'demote', category:'model', until:soon}}}]};
+test('response timing is shown for each model and provider text is escaped', () => {
+  const els = elements(), ctx = upstreamsContext(els);
+  ctx.UPSTREAM_HEALTH.a = {id:'a', status:'available', keys:[{index:0},{index:1,blocked_models:2}],
+    model_timings:{'<model>':{start_ms:321, action_ms:1000, reasoning_ms:679, samples:3}}};
   ctx.renderUps();
-  let output = els['ups-body'].innerHTML;
-  assert.match(output, /API base<\/span>: cooling down \d+s \(transient, rule server-outage\)/);
-  assert.match(output, /API key 2<\/span> <span class="mono">sk-second<\/span>: quarantined until reset \(invalid_key, rule invalid-credential\), 2 failures; 1 model limited: &lt;m&gt;/);
-  assert.doesNotMatch(output, /API key 1/, 'healthy keys are not listed inline');
-  ctx.UP_OPEN_KEYS.add('c');
-  ctx.renderUps();
-  output = els['ups-body'].innerHTML;
-  assert.match(output, /class="up-scope">API key 1<[\s\S]*?class="hc-on">OK</, 'expanded list shows every key');
-  assert.match(output, /class="up-scope">API base<[\s\S]*?class="hc-warn">cooling down/);
-});
-
-test('hit chance % is shown next to the API base and next to each API key', () => {
-  const els = elements();
-  const ctx = upstreamsContext(els);
-  assert.deepEqual([0.795, 0.4, 0.39].map(c => ctx.hitText(c, 10).text + ' ' + ctx.hitText(c, 10).level), ['80% good', '40% mid', '39% bad']);
-  assert.equal(ctx.hitText(undefined, 0).text, '--%');
-  ctx.UPSTREAM_HEALTH.a = {id:'a', status:'available', hit_chance:0.75, attempts:4,
-    keys:[{index:0, hit_chance:1, attempts:3}, {index:1, hit_chance:0, attempts:1}]};
-  ctx.renderUps();
-  let output = els['ups-body'].innerHTML;
-  assert.ok(output.includes('<span class="hit hit-mid" title="API base: 75% of the last 4 requests succeeded">75%</span>'), 'API base %');
-  assert.ok(output.includes('<span class="key-hits">(<span class="hit hit-good" title="API key 1: 100% of the last 3 requests succeeded">100%</span><span class="sep"> · </span><span class="hit hit-bad" title="API key 2: 0% of the last 1 request succeeded">0%</span>)</span>'), 'per-key %');
-  assert.ok(output.includes('title="API base: No requests yet">--%</span>'), 'an unused API base says so');
-  assert.equal((output.match(/class="key-hits"/g) || []).length, 1, 'keys without requests add no list');
-  assert.equal((output.match(/class="hit /g) || []).length, 4 + 2, 'four enabled API bases and two keys; the disabled upstream has no figure');
+  let output=els['ups-body'].innerHTML;
+  assert.match(output,/Model &lt;model&gt;/);
+  assert.match(output,/first output 321ms; reasoning wait 679ms; 3 samples/);
+  assert.match(output,/API key 2/);
+  assert.doesNotMatch(output,/<model>/);
   ctx.UP_OPEN_KEYS.add('a');
   ctx.renderUps();
-  output = els['ups-body'].innerHTML;
-  assert.doesNotMatch(output, /class="key-hits"/, 'the expanded list replaces the inline figures');
-  assert.match(output, /class="up-scope">API base<[\s\S]*?class="up-hit"><span class="hit hit-mid"[^>]*>75%/);
-  assert.match(output, /class="up-scope">API key 1<[\s\S]*?class="up-hit"><span class="hit hit-good"[^>]*>100%/);
-  assert.match(output, /class="up-scope">API key 2<[\s\S]*?class="up-hit"><span class="hit hit-bad"[^>]*>0%/);
+  output=els['ups-body'].innerHTML;
+  assert.match(output,/class="up-scope">API key 1/);
+  assert.match(output,/class="health-on">Ready/);
+});
+
+test('routing rejects invalid or blank numeric fields and preserves zero total timeout', () => {
+  const els=elements(),ctx={$:id=>els[id],STATE:{routing:{request_start_timeout_seconds:0}}};
+  for(const name of ['routingNumberFields','fillRouting','readRoutingConfig']) load(name,ctx);
+  ctx.fillRouting();
+  assert.equal(ctx.readRoutingConfig().request_start_timeout_seconds,0);
+  for(const value of ['',-1,1.5,601]){
+    els['routing-search-timeout'].value=value;
+    assert.throws(()=>ctx.readRoutingConfig(),/whole number/);
+  }
 });
 
 test('health polling exposes API failures without erasing the last snapshot and recovers', async () => {
@@ -151,7 +139,7 @@ test('health polling re-renders only on a change or while a countdown runs', asy
   await ctx.refreshUpstreamHealth();
   await ctx.refreshUpstreamHealth();
   assert.equal(renders,1,'unchanged health does not rebuild the table');
-  ctx.api=async()=>({upstreams:[{id:'a',status:'degraded',endpoint_state:{action:'demote',until:'2999-01-01T00:00:00Z'}}]});
+  ctx.api=async()=>({upstreams:[{id:'a',status:'degraded',cooldown_until:'2999-01-01T00:00:00Z'}]});
   await ctx.refreshUpstreamHealth();
   await ctx.refreshUpstreamHealth();
   assert.equal(renders,3,'a running cooldown keeps its countdown fresh');

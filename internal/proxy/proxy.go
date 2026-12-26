@@ -7,10 +7,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
-	mathrand "math/rand/v2"
 	"net/http"
 	"net/textproto"
 	"sort"
@@ -21,40 +21,55 @@ import (
 	"time"
 
 	"aisense/internal/config"
-	"aisense/internal/debuglog"
-	"aisense/internal/hitchance"
+	"aisense/internal/dubias"
 	"aisense/internal/modelalias"
 	"aisense/internal/pricing"
 	"aisense/internal/protocol"
 	"aisense/internal/routehealth"
 	"aisense/internal/store"
+	"aisense/internal/upstreamerror"
 )
 
 type Proxy struct {
 	Cfg    *config.Manager
-	tor    *torController
 	Store  *store.Store
-	Debug  *debuglog.Logger
 	Health *routehealth.Manager
-	// Pricing feeds the built-in best/shit tier router with online prices;
+	// Pricing feeds the built-in auto-best/auto-cheap router with live benchmarks and prices;
 	// nil falls back to the offline heuristic ranking.
 	Pricing *pricing.Manager
-	// lastProbe throttles the last-resort attempts on cooling upstreams.
-	probeMu   sync.Mutex
-	lastProbe map[string]time.Time
+	// Dubias maps deceptive upstream models to their real underlying model names.
+	Dubias *dubias.Manager
+	Debug   bool
+	// DebugErrors saves request inputs and outputs (and attempt diagnostics) to
+	// the responses/ folder as JSON whenever an error or output anomaly occurs.
+	DebugErrors bool
+	// DebugLast saves the full dialogue and diagnostics to last-responses/:
+	// "all" saves every exchange, "auto" saves once generation has stopped.
+	DebugLast string
 	mu        sync.Mutex
 	rl        map[string]*window
 
-	clientMu sync.RWMutex
-	clients  map[string]*http.Client // pooled per destination (direct / proxy URL)
+	clientMu             sync.RWMutex
+	clients              map[string]*http.Client // pooled per destination (direct / proxy URL)
+	sessionRequirementMu sync.RWMutex
+	sessionRequirements  map[string]sessionRequirement
 
-	upstreamKeyMu sync.Mutex
-	upstreamKeys  map[string]*upstreamKeyPoolState
-	modelAliasMu  sync.Mutex
-	modelAliases  map[string]routeEntry // key: upID|familyKey|thinking
+	upstreamKeyMu     sync.Mutex
+	upstreamKeys      map[string]*upstreamKeyPoolState
+	credentialChanged chan struct{}
 
-	// cachedUpstreams tracks the valid/working upstream for each model family,
-	// keeping it pinned for the configured TTL before re-searching.
+	// tpdReserved holds, per key ID, the estimated tokens of requests that
+	// passed rateCheck's TPD admission but have not yet recorded their actual
+	// usage via Store.Add. Without it, concurrent or large in-flight requests
+	// all see the same not-yet-updated Store.DayTokens total and all pass the
+	// check, overspending the daily budget by an unbounded multiple of it.
+	// Guarded by mu, same as rl.
+	tpdReserved  map[string]int64
+	modelAliasMu sync.Mutex
+	modelAliases map[string]routeEntry // key: upID|familyKey|thinking
+
+	// cachedUpstreams retains successful combinations. Per-model
+	// startup measurements determine which eligible endpoint is attempted first.
 	cachedUpstreamMu sync.RWMutex
 	cachedUpstreams  map[string]*CachedUpstreamEntry // key: typ + ":" + familyKey
 
@@ -62,19 +77,44 @@ type Proxy struct {
 	// served successfully since process start (ephemeral — resets on restart).
 	usedModels sync.Map // string → time.Time
 
-	// Thinking-mode providers that require reasoning_content passed back get
-	// the last answer's reasoning cached here (see reasoning.go).
+	// visionResting holds vision fallback routes that recently failed an image
+	// request (upstreamID|model → time.Time until); see visionRouteRest.
+	visionResting sync.Map
+
+	// Native reasoning is cached by exact client/history/message identity.
 	reasoningMu     sync.Mutex
-	reasoningCache  map[string]reasoningCacheEntry // key: upID|model|apiKeyID
+	reasoningCache  map[string]reasoningCacheEntry // bounded content-addressed history
 	reasoningDemand map[string]time.Time
+
+	// Models that always require reasoning_effort (effort.go).
+	effortDemandMu           sync.Mutex
+	effortDemand             map[string]bool
+	toolsRejectedMu          sync.Mutex
+	toolsRejected            map[string]bool
+	tierEffortRejected       sync.Map // tierEffortRoute -> bool; scoped to the endpoint and raw model
+	tierToolsRejected        sync.Map // tierEffortRoute -> bool; explicit tool-use incompatibility only
+	completionTokensRequired sync.Map // tierEffortRoute -> bool; explicit max_tokens incompatibility
+	implicitOutputBudgets    sync.Map // outputBudgetKey -> outputBudget; provider-quoted default limits
 
 	// Upstreams whose configured scheme does not match their server protocol
 	// get their working scheme remembered here (see schemeheal.go).
-	schemeHealMu   sync.Mutex
-	schemeHeals    map[string]schemeHealEntry // key: upstream ID
-	lastResponseMu sync.Mutex
-	lastResponses  map[string]pendingResponse
+	schemeHealMu sync.Mutex
+	schemeHeals  map[string]schemeHealEntry // key: upstream ID
+
+	// rankedTierPool (tierPool scan + tierRank sort over the whole catalog) is
+	// expensive and tierWalk runs on every request, tier or not, so its result
+	// is cached per tier name until the config or the live price catalog moves.
+	tierCacheMu sync.Mutex
+	tierCache   map[string]tierCacheEntry // key: tier name
 }
+
+type tierCacheEntry struct {
+	cfg     *config.Config
+	priceAt time.Time // zero and ignored when Pricing is nil
+	ranked  []string
+}
+
+const maxBufferedUpstreamBody = 32 << 20
 
 // routeEntry is a sticky model→route mapping with a creation timestamp so it
 // can be expired after StickyUpstreamTTLHours.
@@ -83,31 +123,40 @@ type routeEntry struct {
 	cachedAt time.Time
 }
 
-// CachedUpstreamEntry represents a pinned model→upstream cache mapping with TTL.
+// CachedUpstreamEntry records the latest verified response for a route.
 type CachedUpstreamEntry struct {
-	Type           string    `json:"type"`
-	Model          string    `json:"model"`
-	UpstreamID     string    `json:"upstream_id"`
-	KeyFingerprint string    `json:"-"`
-	CachedAt       time.Time `json:"cached_at"`
-	Identity       string    `json:"-"`
+	Type           string                   `json:"type"`
+	Model          string                   `json:"model"`
+	UpstreamModel  string                   `json:"upstream_model,omitempty"`
+	UpstreamID     string                   `json:"upstream_id"`
+	KeyFingerprint string                   `json:"-"`
+	CachedAt       time.Time                `json:"cached_at"`
+	Identity       string                   `json:"-"`
+	StartTiming    *config.RouteStartTiming `json:"start_timing,omitempty"`
 }
 
 type upstreamKeyPoolState struct {
-	identity string // exact endpoint plus authentication context
-	cursor   uint64
-	cooldown map[string]time.Time
+	identity          string // exact endpoint plus authentication context
+	cursor            uint64
+	cooldown          map[string]time.Time
+	models            map[modelCredential]time.Time
+	rateLimits        map[modelCredential]rateLimitRest
+	rateOverflowUntil time.Time
+	activity          map[modelCredential]*credentialActivity
+	retiredModels     map[string]time.Time
+	targetQueues      map[string]*targetQueue
 }
+
+type modelCredential struct{ model, key string }
 
 type window struct {
 	start time.Time
 	count int
 }
 
-func New(cfg *config.Manager, st *store.Store, debug ...*debuglog.Logger) *Proxy {
+func New(cfg *config.Manager, st *store.Store) *Proxy {
 	p := &Proxy{
 		Cfg:             cfg,
-		tor:             newTorController(cfg.Path()),
 		Store:           st,
 		Health:          routehealth.New(),
 		rl:              map[string]*window{},
@@ -115,13 +164,11 @@ func New(cfg *config.Manager, st *store.Store, debug ...*debuglog.Logger) *Proxy
 		upstreamKeys:    map[string]*upstreamKeyPoolState{},
 		modelAliases:    map[string]routeEntry{},
 		cachedUpstreams: map[string]*CachedUpstreamEntry{},
-		lastProbe:       map[string]time.Time{},
 		reasoningCache:  map[string]reasoningCacheEntry{},
 		reasoningDemand: map[string]time.Time{},
+		effortDemand:    map[string]bool{},
+		toolsRejected:   map[string]bool{},
 		schemeHeals:     map[string]schemeHealEntry{},
-	}
-	if len(debug) > 0 {
-		p.Debug = debug[0]
 	}
 	// Served-model history survives restarts through the persisted cached
 	// routes, so the panel never falls back to an empty "no data" state.
@@ -130,14 +177,42 @@ func New(cfg *config.Manager, st *store.Store, debug ...*debuglog.Logger) *Proxy
 			p.usedModels.Store(route.Model, route.CachedAt)
 		}
 	}
+	// Old cache entries have no timing and keep the configured startup cap.
+	// Restore only identity- and credential-validated successful pairs.
+	for _, entry := range p.successfulRouteEntries("openai", "") {
+		p.restoreRouteTiming(entry)
+	}
+	for _, entry := range p.successfulRouteEntries("anthropic", "") {
+		p.restoreRouteTiming(entry)
+	}
 	return p
 }
 
+func (p *Proxy) restoreRouteTiming(entry CachedUpstreamEntry) {
+	if entry.StartTiming == nil {
+		return
+	}
+	for _, up := range p.Cfg.Get().Upstreams {
+		if up.ID == entry.UpstreamID {
+			timing := entry.StartTiming
+			model := entry.UpstreamModel
+			if model == "" {
+				model = entry.Model
+			}
+			p.Health.RestoreStartTiming(up, model, routehealth.StartTiming{Latency: time.Duration(timing.LatencyMS * float64(time.Millisecond)), Samples: timing.Samples, ObservedAt: timing.ObservedAt, RecentMax: time.Duration(timing.RecentMaxMS * float64(time.Millisecond))})
+			return
+		}
+	}
+}
+
 type traceContext struct {
-	id       string
-	started  time.Time
-	attempts int
-	selected string
+	id                  string
+	started             time.Time
+	attempts            int
+	selected            string
+	startTimeoutSeconds int
+	mu                  sync.Mutex
+	seenOnce            map[string]bool
 }
 
 type traceContextKey struct{}
@@ -149,76 +224,55 @@ func newTraceID() string {
 }
 
 func traceFrom(r *http.Request) *traceContext {
+	if r == nil {
+		return nil
+	} // background lifecycle events have no HTTP request
 	trace, _ := r.Context().Value(traceContextKey{}).(*traceContext)
 	return trace
 }
 
+func (p *Proxy) traceOnce(r *http.Request, event, key string, fields map[string]any) {
+	if p == nil || !p.Debug {
+		return
+	}
+	if tc := traceFrom(r); tc != nil {
+		tc.mu.Lock()
+		if tc.seenOnce == nil {
+			tc.seenOnce = make(map[string]bool, 8)
+		}
+		dedupKey := event + "\x00" + key
+		if tc.seenOnce[dedupKey] {
+			tc.mu.Unlock()
+			return
+		}
+		tc.seenOnce[dedupKey] = true
+		tc.mu.Unlock()
+	}
+	p.trace(r, event, fields)
+}
+
 func (p *Proxy) trace(r *http.Request, event string, fields map[string]any) {
-	if p.Debug == nil || p.Debug.LastResponseOnly() {
+	if p == nil || !p.Debug {
 		return
 	}
 	traceID := ""
-	if trace := traceFrom(r); trace != nil {
-		traceID = trace.id
-	}
-	p.Debug.Event(traceID, event, fields)
-}
-
-type traceResponseWriter struct {
-	http.ResponseWriter
-	proxy           *Proxy
-	req             *http.Request
-	status          int
-	bytes           int64
-	seq             int
-	stream          *debuglog.Stream
-	conversationID  string
-	conversationSeq uint64
-	responseBody    bytes.Buffer
-}
-
-func (w *traceResponseWriter) WriteHeader(status int) {
-	if w.status == 0 {
-		w.status = status
-		w.proxy.trace(w.req, "client.response", map[string]any{"status": status, "headers": w.proxy.Debug.Headers(w.Header())})
-	}
-	w.ResponseWriter.WriteHeader(status)
-}
-
-func (w *traceResponseWriter) Write(body []byte) (int, error) {
-	if w.status == 0 {
-		w.WriteHeader(http.StatusOK)
-	}
-	n, err := w.ResponseWriter.Write(body)
-	if n > 0 {
-		w.seq++
-		w.bytes += int64(n)
-		if w.proxy.Debug.LastResponseOnly() {
-			if w.proxy.Debug.Enabled() && w.conversationID != "" {
-				_, _ = w.responseBody.Write(body[:n])
-			}
-			return n, err
+	var elapsedMS int64
+	if tc := traceFrom(r); tc != nil {
+		traceID = tc.id
+		if !tc.started.IsZero() {
+			elapsedMS = time.Since(tc.started).Milliseconds()
 		}
-		if strings.Contains(w.Header().Get("Content-Type"), "text/event-stream") {
-			if w.stream == nil {
-				w.stream = &debuglog.Stream{Logger: w.proxy.Debug, Emit: func(body any) {
-					w.proxy.trace(w.req, "client.response_chunk", map[string]any{"status": w.status, "body": body})
-				}}
-			}
-			w.stream.Write(body[:n])
-			return n, err
-		}
-		w.proxy.trace(w.req, "client.response_chunk", map[string]any{
-			"sequence": w.seq, "status": w.status, "body": w.proxy.Debug.Body(body[:n], w.Header().Get("Content-Type")),
-		})
 	}
-	return n, err
-}
-
-func (w *traceResponseWriter) Flush() {
-	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
-		flusher.Flush()
+	if len(fields) == 0 {
+		log.Printf("[aisense:debug] event=%s trace=%s elapsed_ms=%d", event, traceID, elapsedMS)
+		return
 	}
+	payload, err := json.Marshal(fields)
+	if err != nil {
+		log.Printf("[aisense:debug] event=%s trace=%s elapsed_ms=%d fields=%v", event, traceID, elapsedMS, fields)
+		return
+	}
+	log.Printf("[aisense:debug] event=%s trace=%s elapsed_ms=%d %s", event, traceID, elapsedMS, string(payload))
 }
 
 // ---------------------------------------------------------------------------
@@ -248,8 +302,43 @@ func modelUnavailableMsg(model string) string {
 // attemptSummary collects why the upstreams could not serve a model. The client
 // only hears "unavailable"; the reasons go to the server log and the trace.
 type attemptSummary struct {
-	upstreams map[string]bool
-	reasons   map[string]int
+	upstreams             map[string]bool
+	reasons               map[string]int
+	unresponsiveEndpoints map[requestEndpoint]bool
+	invalidEndpoints      map[requestEndpoint]bool
+	failedCredentials     map[requestCredential]int
+	familyFailures        map[requestCredential]int
+	searchHistory         map[requestCredential]routeHistory
+	lastResort            *searchWaitBudget
+	recoveryWait          *searchWaitBudget
+	exhaustedCredentials  map[requestCredential]bool
+	searchedCredentials   map[requestCredential]bool
+	searchAliases         map[searchAccount]string
+	refusedAliases        map[requestCredential]bool
+	retryAt               time.Time
+	wakeups               map[<-chan struct{}]bool
+	targetRequest         *targetQueueRequest
+	// Only the server log reads these: who asked, when, the request's shape,
+	// and who answered with which model.
+	client        string
+	started       time.Time
+	answeredBy    string
+	answeredModel string
+	errorStatus   int  // the client got this upstream error, not an answer
+	streamBroke   bool // the answer started but the upstream cut it off
+	images        int
+	bytes         int
+	// A refusal that may be one upstream's own limitation waits here until
+	// the other upstreams had their turn; refused leaves its sender out.
+	deferred      *forwardResult
+	deferredBy    string
+	deferredModel string
+	refused       map[string]bool
+	namedBy       map[string]bool // hosts whose refusal named a field
+	// tpdEstimate is this request's TPD admission reservation (see rateCheck
+	// and releaseTPDReservation), computed once so the amount released
+	// exactly matches what was reserved.
+	tpdEstimate int64
 }
 
 func (a *attemptSummary) add(upstreamID, reason string) {
@@ -274,6 +363,8 @@ var reasonWords = map[string]string{
 	"request":    "request refused",
 	"transient":  "API base down",
 	"quota":      "spent quota",
+	"vision":     "cannot read images",
+	"":           "unclassified error",
 }
 
 func (a *attemptSummary) String() string {
@@ -298,7 +389,7 @@ func (a *attemptSummary) String() string {
 // ---------------------------------------------------------------------------
 // rate limiting
 
-func (p *Proxy) rateCheck(key *config.APIKey) (bool, string) {
+func (p *Proxy) rateCheck(key *config.APIKey, tpdEstimate int64) (bool, string) {
 	if key.RPM <= 0 && key.RPD <= 0 && key.TPD <= 0 {
 		return true, ""
 	}
@@ -328,11 +419,67 @@ func (p *Proxy) rateCheck(key *config.APIKey) (bool, string) {
 	}
 	if key.TPD > 0 {
 		in, out := p.Store.DayTokens(key.ID)
-		if in+out >= int64(key.TPD) {
+		// Recorded usage lags: it only lands after the upstream responds, via
+		// Store.Add. Reserve this request's estimate against the budget now,
+		// so concurrent or large in-flight requests can't all see the same
+		// stale total and all pass. Released by releaseTPDReservation once the
+		// request completes and its actual usage (if any) has been recorded.
+		if in+out+p.tpdReserved[key.ID]+tpdEstimate > int64(key.TPD) {
 			return false, "tpd"
 		}
+		if p.tpdReserved == nil {
+			p.tpdReserved = map[string]int64{}
+		}
+		p.tpdReserved[key.ID] += tpdEstimate
 	}
 	return true, ""
+}
+
+// releaseTPDReservation undoes the reservation rateCheck added for this
+// request's estimate once the request has finished (and recorded any actual
+// usage), so it stops counting against future admission checks.
+func (p *Proxy) releaseTPDReservation(keyID string, estimate int64) {
+	if estimate <= 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if v := p.tpdReserved[keyID] - estimate; v > 0 {
+		p.tpdReserved[keyID] = v
+	} else {
+		delete(p.tpdReserved, keyID)
+	}
+}
+
+// estimateRequestTokens bounds how many tokens a request could plausibly
+// consume, for TPD admission purposes: a rough prompt-size estimate from the
+// body length plus the client's declared output cap, or a conservative
+// provider-output-ceiling default (matching the assumption already made in
+// output_budget.go) when none was declared.
+func estimateRequestTokens(body []byte) int64 {
+	output := int64(131072)
+	if declared, ok := declaredMaxTokens(body); ok {
+		output = declared
+	}
+	return int64(len(body)/4) + output
+}
+
+func declaredMaxTokens(body []byte) (int64, bool) {
+	var doc map[string]json.RawMessage
+	if json.Unmarshal(body, &doc) != nil {
+		return 0, false
+	}
+	for _, field := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
+		raw, ok := doc[field]
+		if !ok {
+			continue
+		}
+		var n int64
+		if json.Unmarshal(raw, &n) == nil && n > 0 {
+			return n, true
+		}
+	}
+	return 0, false
 }
 
 func allowedModel(key *config.APIKey, model string) bool {
@@ -362,7 +509,7 @@ func (p *Proxy) findKey(r *http.Request) *config.APIKey {
 		return nil
 	}
 	for _, k := range p.Cfg.Get().APIKeys {
-		if k.Key == cred {
+		if k != nil && !k.IsManagement() && k.Key == cred {
 			return k
 		}
 	}
@@ -372,7 +519,10 @@ func (p *Proxy) findKey(r *http.Request) *config.APIKey {
 // ---------------------------------------------------------------------------
 // routing
 
-func (p *Proxy) eligibleCandidates(typ, model string, preferThinking bool, boost []string) []*config.Upstream {
+func (p *Proxy) eligibleCandidatesWithContext(ctx context.Context, typ, model string, preferThinking bool, boost []string) []*config.Upstream {
+	if plan := automaticVariantPlanFromContext(ctx); plan != nil && plan.ownsAttempt(model) {
+		return plan.eligibleUpstreams(p, model)
+	}
 	cfg := p.Cfg.Get()
 	var out []*config.Upstream
 	for _, up := range cfg.Upstreams {
@@ -381,38 +531,20 @@ func (p *Proxy) eligibleCandidates(typ, model string, preferThinking bool, boost
 		}
 		if _, ok := resolveUpstreamModelBoost(up, model, preferThinking, boost); ok {
 			out = append(out, up)
+		} else if p.Dubias != nil && len(p.Dubias.DeceptiveRawRoutes(up.ID, model)) > 0 {
+			out = append(out, up)
 		}
 	}
 	return out
 }
 
 func (p *Proxy) candidates(typ, model string, preferThinking bool, boost []string) []*config.Upstream {
-	cands := p.Health.Order(p.eligibleCandidates(typ, model, preferThinking, boost), model)
-	variantRank := func(up *config.Upstream) int {
-		for _, route := range modelalias.BoostedVariantCandidates(up.Models, up.ModelAliases, model, preferThinking, boost) {
-			if upstreamModelBlocked(up, route) {
-				continue
-			}
-			for i, suffix := range boost {
-				if modelalias.Matches(route, model+"-"+suffix) {
-					return i
-				}
-			}
-		}
-		return len(boost)
-	}
-	if len(cands) > 1 && len(boost) > 0 {
-		sort.SliceStable(cands, func(i, j int) bool { return variantRank(cands[i]) < variantRank(cands[j]) })
-	}
-	if len(cands) < 2 {
-		return p.hitchanceOrder(cands, model, boost)
-	}
-	// Do not promote the last successful upstream ahead of the health/load
-	// ordering. A global sticky route pins every client to one provider, defeats
-	// round-robin ties and makes parallel traffic overload that provider even
-	// while equivalent upstreams are idle. Health.Order already rotates equal
-	// candidates and accounts for in-flight requests; keep its ordering intact.
-	return p.hitchanceOrder(cands, model, boost)
+	return p.candidatesWithContext(context.Background(), typ, model, preferThinking, boost)
+}
+
+func (p *Proxy) candidatesWithContext(ctx context.Context, typ, model string, preferThinking bool, boost []string) []*config.Upstream {
+	cands := p.Health.Order(p.eligibleCandidatesWithContext(ctx, typ, model, preferThinking, boost), model)
+	return p.preferSuccessfulRoutesWithContext(ctx, typ, model, cands, preferThinking, boost)
 }
 
 func userModelName(model string) string {
@@ -487,12 +619,16 @@ func (p *Proxy) fuzzyRoutingModel(typ, requested string) (string, bool) {
 			}
 		}
 	}
-	return modelalias.FuzzyMatch(names, requested)
+	return modelalias.FuzzyMatchAtPercent(names, requested, p.Cfg.Get().Models.EffectiveTextMatchPercentage())
 }
 
 // Fuzzy routing only uses advertised raw routes, never synthesized thinking or
 // effort variants, and never lets a wildcard evade the selected target policy.
 func fuzzyModelRoutes(up *config.Upstream, key *config.APIKey, requested, target string) []string {
+	return fuzzyModelRoutesAtPercent(up, key, requested, target, modelalias.DefaultTextMatchPercentage)
+}
+
+func fuzzyModelRoutesAtPercent(up *config.Upstream, key *config.APIKey, requested, target string, percent int) []string {
 	if !allowedModel(key, requested) || !allowedModel(key, target) ||
 		upstreamModelBlocked(up, requested) || upstreamModelBlocked(up, target) {
 		return nil
@@ -509,7 +645,7 @@ func fuzzyModelRoutes(up *config.Upstream, key *config.APIKey, requested, target
 				upstreamModelBlocked(up, raw) || !allowedModel(key, model) || !allowedModel(key, raw) {
 				continue
 			}
-			if _, ok := modelalias.FuzzyMatch([]string{raw}, requested); ok {
+			if _, ok := modelalias.FuzzyMatchAtPercent([]string{raw}, requested, percent); ok {
 				out = append(out, raw)
 				seen[raw] = true
 				if len(out) == modelalias.MaxCandidates {
@@ -534,6 +670,14 @@ func (p *Proxy) writeModelsList(w http.ResponseWriter, typ string, key *config.A
 			continue
 		}
 		for _, raw := range up.VisibleModelNames() {
+			if p.Dubias != nil {
+				if real, deceptive := p.Dubias.RealModelName(up.ID, raw); deceptive {
+					if modelalias.SelectableModel(real) && allowedModel(key, real) {
+						names = append(names, real)
+					}
+					continue
+				}
+			}
 			model := displayModelName(raw)
 			if model == "" || model == "*" || !modelalias.SelectableModel(model) || !modelalias.SelectableModel(raw) || !allowedModel(key, model) {
 				continue
@@ -549,7 +693,7 @@ func (p *Proxy) writeModelsList(w http.ResponseWriter, typ string, key *config.A
 	for _, combo := range p.comboNamesFor(key) {
 		items = append(items, modelItem{ID: combo, Object: "model", Created: 0, OwnedBy: "aisense"})
 	}
-	for _, tier := range []string{modelalias.TierBest, modelalias.TierShit} {
+	for _, tier := range []string{modelalias.TierBest, modelalias.TierCheap, modelalias.TierFree} {
 		if walk := p.tierWalk(tier, key); len(walk) > 0 {
 			items = append(items, modelItem{ID: tier, Object: "model", Created: 0, OwnedBy: "aisense"})
 		}
@@ -602,22 +746,26 @@ func anyAllowedModel(key *config.APIKey, models []string) bool {
 }
 
 // ---------------------------------------------------------------------------
-// built-in price tiers ("best" / "shit")
+// built-in auto-model tiers ("auto-best" / "auto-cheap" / "free")
 
 // tierPool collects every selectable model the enabled catalog currently
 // advertises: the raw routes tiers are ranked and later resolved against.
 func (p *Proxy) tierPool() []string {
 	var pool []string
-	for _, up := range p.Cfg.Get().Upstreams {
-		if !up.ModelsVisible() {
-			continue
-		}
-		for _, raw := range up.VisibleModelNames() {
-			if !modelalias.SelectableModel(raw) || upstreamModelBlocked(up, raw) {
-				continue
-			}
-			pool = append(pool, raw)
-		}
+	cfg := p.Cfg.Get()
+	for _, up := range cfg.Upstreams {
+		pool = append(pool, cfg.Models.TierModelNames(up)...)
+	}
+	return pool
+}
+
+// freeTierPool collects every selectable visible model (including ":free" /
+// "-free" alias spellings) eligible for the built-in "free" tier.
+func (p *Proxy) freeTierPool() []string {
+	var pool []string
+	cfg := p.Cfg.Get()
+	for _, up := range cfg.Upstreams {
+		pool = append(pool, cfg.Models.FreeTierModelNames(up)...)
 	}
 	return pool
 }
@@ -626,9 +774,9 @@ func (p *Proxy) tierPool() []string {
 // when the pricing manager is wired, otherwise by the offline heuristic.
 func (p *Proxy) tierRank(pool []string, tier string) []string {
 	if p.Pricing != nil {
-		return p.Pricing.TierCandidates(pool, tier)
+		return p.Pricing.RankTierCandidates(pool, tier)
 	}
-	return modelalias.TierCandidates(pool, tier)
+	return modelalias.RankTierCandidates(pool, tier)
 }
 
 // tierWalk expands a built-in tier name into the ordered list of models to
@@ -641,7 +789,7 @@ func (p *Proxy) tierWalk(model string, key *config.APIKey) []string {
 	}
 	var out []string
 	seen := map[string]bool{}
-	for _, name := range p.tierRank(p.tierPool(), tier) {
+	for _, name := range p.rankedTierPool(tier) {
 		if seen[name] || !allowedModel(key, name) {
 			continue
 		}
@@ -649,6 +797,43 @@ func (p *Proxy) tierWalk(model string, key *config.APIKey) []string {
 		out = append(out, name)
 	}
 	return out
+}
+
+// rankedTierPool returns the catalog-wide ranked candidate list for tier:
+// every enabled upstream's eligible models (tierPool/freeTierPool), ordered
+// by tierRank. Every request through the main handler calls tierWalk once —
+// even for a specific, non-tier model, just to size a fallback check — so
+// this full catalog scan plus sort is cached per tier name until either the
+// config changes (new *config.Config, compared by pointer identity) or, when
+// an online price manager is wired, its catalog is refreshed; the cache never
+// grows past the handful of built-in tier names. The per-key allow filter in
+// tierWalk still runs on every call: it is cheap and the result differs by key.
+func (p *Proxy) rankedTierPool(tier string) []string {
+	cfg := p.Cfg.Get()
+	var priceAt time.Time
+	if p.Pricing != nil {
+		priceAt = p.Pricing.FetchedAt()
+	}
+	p.tierCacheMu.Lock()
+	if entry, ok := p.tierCache[tier]; ok && entry.cfg == cfg && entry.priceAt.Equal(priceAt) {
+		p.tierCacheMu.Unlock()
+		return entry.ranked
+	}
+	p.tierCacheMu.Unlock()
+
+	pool := p.tierPool()
+	if tier == modelalias.TierFree {
+		pool = p.freeTierPool()
+	}
+	ranked := p.tierRank(pool, tier)
+
+	p.tierCacheMu.Lock()
+	if p.tierCache == nil {
+		p.tierCache = map[string]tierCacheEntry{}
+	}
+	p.tierCache[tier] = tierCacheEntry{cfg: cfg, priceAt: priceAt, ranked: ranked}
+	p.tierCacheMu.Unlock()
+	return ranked
 }
 
 func (p *Proxy) writeModelObject(w http.ResponseWriter, key *config.APIKey, model string) bool {
@@ -673,7 +858,23 @@ func (p *Proxy) writeModelObject(w http.ResponseWriter, key *config.APIKey, mode
 	if !allowedModel(key, model) {
 		return false
 	}
-	for _, up := range p.Cfg.Get().Upstreams {
+	cfg := p.Cfg.Get()
+	for _, up := range cfg.Upstreams {
+		if p.Dubias != nil && up.ModelsVisible() && len(p.Dubias.DeceptiveRawRoutes(up.ID, model)) > 0 {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": model, "object": "model", "created": 0, "owned_by": "aisense"})
+			return true
+		}
+		if cfg.Models.AutomaticVariants && up.ModelsVisible() {
+			for _, raw := range up.Models {
+				if (modelalias.Matches(raw, model) || modelalias.SameVariantRoot(raw, model)) && !upstreamModelBlocked(up, raw) {
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{"id": model, "object": "model", "created": 0, "owned_by": "aisense"})
+					return true
+				}
+			}
+			continue
+		}
 		if !up.ModelVisible(model) {
 			continue
 		}
@@ -689,15 +890,7 @@ func (p *Proxy) writeModelObject(w http.ResponseWriter, key *config.APIKey, mode
 }
 
 func (p *Proxy) stickyTTL() time.Duration {
-	h := p.Cfg.Get().Hitchance.StickyUpstreamTTLHours
-	if h <= 0 {
-		h = 24
-	}
-	return time.Duration(h) * time.Hour
-}
-
-func (p *Proxy) upstreamCacheTTL() time.Duration {
-	h := p.Cfg.Get().Hitchance.UpstreamCacheTTLHours
+	h := p.Cfg.Get().Routing.StickyUpstreamTTLHours
 	if h <= 0 {
 		h = 24
 	}
@@ -771,20 +964,12 @@ func upstreamCacheKey(typ, model string) string {
 
 func (p *Proxy) getCachedUpstream(typ, model string) *config.Upstream {
 	key := upstreamCacheKey(typ, model)
-	ttl := p.upstreamCacheTTL()
-	now := time.Now()
 
 	p.cachedUpstreamMu.RLock()
 	entry := p.cachedUpstreams[key]
 	p.cachedUpstreamMu.RUnlock()
 
 	if entry == nil {
-		return nil
-	}
-	if now.Sub(entry.CachedAt) > ttl {
-		p.cachedUpstreamMu.Lock()
-		delete(p.cachedUpstreams, key)
-		p.cachedUpstreamMu.Unlock()
 		return nil
 	}
 
@@ -797,7 +982,7 @@ func (p *Proxy) getCachedUpstream(typ, model string) *config.Upstream {
 	return nil
 }
 
-func (p *Proxy) setCachedUpstream(typ, model string, up *config.Upstream, usedKey string) {
+func (p *Proxy) setCachedUpstream(typ, model string, up *config.Upstream, usedKey string, rawModels ...string) {
 	if up == nil {
 		return
 	}
@@ -811,18 +996,45 @@ func (p *Proxy) setCachedUpstream(typ, model string, up *config.Upstream, usedKe
 		UpstreamID:     up.ID,
 		KeyFingerprint: config.KeyFingerprint(usedKey),
 		CachedAt:       time.Now(),
-		Identity:       up.HitchanceIdentity(),
+		Identity:       up.RoutingIdentity(),
 	}
+	if len(rawModels) > 0 {
+		entry.UpstreamModel = rawModels[0]
+	}
+	if p.Health != nil {
+		timingModel := model
+		if entry.UpstreamModel != "" {
+			timingModel = entry.UpstreamModel
+		}
+		if timing := p.Health.StartTiming(up, timingModel); timing.Samples > 0 {
+			entry.StartTiming = &config.RouteStartTiming{LatencyMS: float64(timing.Latency) / float64(time.Millisecond), Samples: timing.Samples, ObservedAt: timing.ObservedAt, RecentMaxMS: float64(timing.RecentMax) / float64(time.Millisecond)}
+		}
+	}
+	cacheKey := upstreamCacheKey(typ, model)
 	p.cachedUpstreamMu.Lock()
 	if p.cachedUpstreams == nil {
 		p.cachedUpstreams = map[string]*CachedUpstreamEntry{}
 	}
-	p.cachedUpstreams[upstreamCacheKey(typ, model)] = entry
+	prev := p.cachedUpstreams[cacheKey]
+	p.cachedUpstreams[cacheKey] = entry
 	p.cachedUpstreamMu.Unlock()
-	if err := p.Cfg.RecordCachedRoute(up, typ, displayName, entry.KeyFingerprint); err != nil {
+	// Every successful response reaches here, so persisting on every call would
+	// force a config save (disk read + write under the global config lock) at
+	// the rate of ordinary proxy traffic. The in-memory cache above, used for
+	// routing, is still refreshed every time; the on-disk copy — used only to
+	// restore routing hints across a restart — is debounced to this interval
+	// while the route itself (upstream/credential/raw-model) stays the same.
+	if prev != nil && prev.UpstreamID == entry.UpstreamID && prev.KeyFingerprint == entry.KeyFingerprint && prev.UpstreamModel == entry.UpstreamModel && entry.CachedAt.Sub(prev.CachedAt) < cacheRoutePersistInterval {
+		return
+	}
+	if err := p.Cfg.RecordCachedModelRoute(up, typ, displayName, entry.UpstreamModel, entry.KeyFingerprint, entry.StartTiming); err != nil {
 		log.Printf("[aisense] could not save cached route: %v", err)
 	}
 }
+
+// cacheRoutePersistInterval bounds how often setCachedUpstream persists a
+// repeated route hit to disk; see the comment at its call site.
+const cacheRoutePersistInterval = 5 * time.Minute
 
 // recordUsedModel records a successfully-served model name in the in-process
 // used-models set (Feature 1).
@@ -854,10 +1066,9 @@ func (p *Proxy) UsedModels() []string {
 	return out
 }
 
-// CachedUpstreams returns entries from the upstream cache that are
-// still within the TTL. Stale entries are purged during this call.
+// CachedUpstreams presents verified routes that are currently usable. Historical
+// success evidence is retained independently for routing and never expires.
 func (p *Proxy) CachedUpstreams() []CachedUpstreamEntry {
-	ttl := p.upstreamCacheTTL()
 	cfg := p.Cfg.Get()
 	owners := make(map[string]*config.Upstream, len(cfg.Upstreams))
 	for _, up := range cfg.Upstreams {
@@ -865,25 +1076,24 @@ func (p *Proxy) CachedUpstreams() []CachedUpstreamEntry {
 			owners[up.ID] = up
 		}
 	}
-	now := time.Now()
 	entries := map[string]CachedUpstreamEntry{}
 	add := func(entry CachedUpstreamEntry) {
 		up := owners[entry.UpstreamID]
-		if up == nil || entry.Identity != "" && entry.Identity != up.HitchanceIdentity() || now.Sub(entry.CachedAt) > ttl || !up.ModelVisible(entry.Model) {
+		if up == nil || entry.Identity != "" && entry.Identity != up.RoutingIdentity() || !up.ModelVisible(entry.Model) || !cachedCredentialPresent(up, entry.KeyFingerprint) || !p.cachedEntryAvailable(up, entry) {
 			return
 		}
-		key := entry.Type + ":" + modelalias.FamilyKey(entry.Model) + ":" + entry.UpstreamID
+		key := (config.CachedRoute{Type: entry.Type, Model: entry.Model, UpstreamModel: entry.UpstreamModel, UpstreamID: entry.UpstreamID, KeyFingerprint: entry.KeyFingerprint}).CacheKey()
 		if old, ok := entries[key]; !ok || entry.CachedAt.After(old.CachedAt) {
 			entries[key] = entry
 		}
 	}
 	for _, saved := range cfg.CachedRoutes {
-		add(CachedUpstreamEntry{Type: saved.Type, Model: saved.Model, UpstreamID: saved.UpstreamID, KeyFingerprint: saved.KeyFingerprint, CachedAt: saved.CachedAt, Identity: saved.Identity})
+		add(CachedUpstreamEntry{Type: saved.Type, Model: saved.Model, UpstreamModel: saved.UpstreamModel, UpstreamID: saved.UpstreamID, KeyFingerprint: saved.KeyFingerprint, CachedAt: saved.CachedAt, Identity: saved.Identity, StartTiming: saved.StartTiming})
 	}
 	p.cachedUpstreamMu.Lock()
 	defer p.cachedUpstreamMu.Unlock()
 	for k, e := range p.cachedUpstreams {
-		if now.Sub(e.CachedAt) > ttl {
+		if up := owners[e.UpstreamID]; up == nil || e.Identity != "" && e.Identity != up.RoutingIdentity() {
 			delete(p.cachedUpstreams, k)
 			continue
 		}
@@ -958,7 +1168,7 @@ func (p *Proxy) rememberedModelRoute(up *config.Upstream, requested string, boos
 		}
 	}
 	p.modelAliasMu.Lock()
-	defer p.modelAliasMu.Unlock()
+	remembered := ""
 	for _, preferThinking := range []bool{true, false} {
 		key := routeStateKey(up.ID, requested, preferThinking, boost)
 		entry := p.modelAliases[key]
@@ -970,19 +1180,37 @@ func (p *Proxy) rememberedModelRoute(up *config.Upstream, requested string, boos
 			delete(p.modelAliases, key)
 			continue
 		}
-		return entry.route
+		remembered = entry.route
+		break
 	}
-	return ""
+	p.modelAliasMu.Unlock()
+	if remembered != "" {
+		return p.fastestEquivalentModelRoute(up, requested, remembered, valid)
+	}
+	var newest config.CachedRoute
+	for _, route := range p.Cfg.Get().CachedRoutes {
+		if route.UpstreamID != up.ID || route.Identity != up.RoutingIdentity() || modelalias.FamilyKey(route.Model) != modelalias.FamilyKey(requested) || !valid[route.UpstreamModel] || !cachedCredentialPresent(up, route.KeyFingerprint) {
+			continue
+		}
+		if route.CachedAt.After(newest.CachedAt) && p.cachedEntryReady(up, CachedUpstreamEntry{Model: route.Model, UpstreamModel: route.UpstreamModel, KeyFingerprint: route.KeyFingerprint}) {
+			newest = route
+		}
+	}
+	return p.fastestEquivalentModelRoute(up, requested, newest.UpstreamModel, valid)
 }
 
 func retryAfterCooldown(header http.Header) time.Duration {
-	duration := time.Minute
-	if retryAfter := strings.TrimSpace(header.Get("Retry-After")); retryAfter != "" {
-		if seconds, err := strconv.Atoi(retryAfter); err == nil && seconds >= 0 {
-			duration = time.Duration(seconds) * time.Second
-		} else if when, err := http.ParseTime(retryAfter); err == nil && when.After(time.Now()) {
-			duration = time.Until(when)
+	const maximum = 24 * time.Hour
+	duration := 10 * time.Second
+	value := strings.TrimSpace(header.Get("Retry-After"))
+	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil && seconds >= 0 {
+		// Clamp before multiplying to prevent duration overflow.
+		if seconds >= int64(maximum/time.Second) {
+			return maximum
 		}
+		duration = time.Duration(seconds) * time.Second
+	} else if when, err := http.ParseTime(value); err == nil && when.After(time.Now()) {
+		duration = min(time.Until(when), maximum)
 	}
 	return duration
 }
@@ -998,30 +1226,44 @@ func upstreamURL(base, prefix, clientPath string) string {
 // forwarding
 
 type forwardResult struct {
+	startGuard *responseStartGuard // useful output latency, excluding Tor queueing
 	// Original provider evidence is distinct from a translated client error.
 	// Nil leaves native responses unchanged; local failures never populate it.
-	upstreamEvidence *hitchance.Input
+	upstreamEvidence *upstreamEvidence
 	localFailure     bool // validation/conversion output is not upstream evidence
 	// protocolUnsupported marks a local failure that is specific to this
 	// upstream (the resolver could not confirm any compatible endpoint for the
 	// operation). Unlike client-request-shape failures, it can be resolved by
 	// trying the next eligible upstream.
 	protocolUnsupported bool
-	hitchance           hitchance.Decision
+	cooling             bool
 	streamFailed        bool
 	status              int
 	header              http.Header
 	body                []byte
 	committed           bool   // true when the response was already streamed to the client
 	usedKey             string // the upstream credential this result was fetched with
+	// visionRejected marks an upstream that refused the request because it
+	// cannot read its images. That says nothing about the key or the endpoint,
+	// so no policy decision is recorded for it.
+	visionRejected bool
+	// invalidAnswer is a web frontend masquerading as an API response. Its
+	// earlier success-cache entry must be removed, unlike temporary rate limits.
+	invalidAnswer   bool
+	credentialIssue credentialIssue
+	// notice is a provider notice that came as the model's answer (canned.go).
+	notice string
 }
 
 func hasLogicalErrorEnvelope(body []byte) bool {
-	return hitchance.HasErrorEnvelope(body)
+	return upstreamerror.HasErrorEnvelope(body)
 }
 
 func logicalErrorStatus(body []byte) int {
-	lower := hitchance.ErrorText(body)
+	if missingProviderSession(http.StatusBadRequest, body) {
+		return http.StatusBadRequest
+	}
+	lower := upstreamerror.ErrorText(body)
 	if modelalias.RetryableError(http.StatusBadRequest, lower) {
 		return http.StatusNotFound
 	}
@@ -1046,72 +1288,395 @@ func logicalErrorStatus(body []byte) int {
 func readFirstSSEFrame(reader *bufio.Reader, limit int) ([]byte, error) {
 	var first bytes.Buffer
 	for first.Len() < limit {
-		line, err := reader.ReadBytes('\n')
+		line, err := reader.ReadSlice('\n')
+		remaining := limit - first.Len()
+		if len(line) > remaining {
+			first.Write(line[:remaining])
+			return first.Bytes(), errStreamOpeningTooLarge
+		}
 		first.Write(line)
-		if len(bytes.TrimSpace(line)) == 0 && bytes.Contains(first.Bytes(), []byte("data:")) {
+		if err != bufio.ErrBufferFull && len(bytes.TrimSpace(line)) == 0 && bytes.Contains(first.Bytes(), []byte("data:")) {
 			return first.Bytes(), err
+		}
+		if err == bufio.ErrBufferFull {
+			continue
 		}
 		if err != nil {
 			return first.Bytes(), err
 		}
 	}
-	return first.Bytes(), nil
+	return first.Bytes(), errStreamOpeningTooLarge
+}
+
+func appendBufferedUpstreamBody(first []byte, rest io.Reader) ([]byte, error) {
+	if len(first) > maxBufferedUpstreamBody {
+		return nil, fmt.Errorf("upstream response exceeds %d bytes", maxBufferedUpstreamBody)
+	}
+	remaining := maxBufferedUpstreamBody - len(first)
+	tail, err := io.ReadAll(io.LimitReader(rest, int64(remaining)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(tail) > remaining {
+		return nil, fmt.Errorf("upstream response exceeds %d bytes", maxBufferedUpstreamBody)
+	}
+	return append(first, tail...), nil
 }
 
 type responseStartGuard struct {
-	once     sync.Once
+	mu       sync.Mutex
+	stopped  bool
 	timer    *time.Timer
 	cancel   context.CancelFunc
 	timedOut atomic.Bool
+	limit    time.Duration
+	sentAt   time.Time
+	answerAt time.Time
+	actionAt time.Time
+	onAnswer func(time.Duration)
+	onAccept func(time.Duration)
+	onSend   func()
+	accepted bool
+	onAction func(time.Duration, time.Duration)
+}
+
+// A valid response can arrive within one clock tick on a fast local relay.
+// Keep it measurable instead of treating a zero duration as missing output.
+func responseElapsed(sent, arrived time.Time) time.Duration {
+	return max(time.Nanosecond, arrived.Sub(sent))
+}
+
+func (g *responseStartGuard) actionStarted() {
+	g.mu.Lock()
+	if !g.actionAt.IsZero() || g.sentAt.IsZero() {
+		g.mu.Unlock()
+		return
+	}
+	g.actionAt = time.Now()
+	action := responseElapsed(g.sentAt, g.actionAt)
+	reasoning := time.Duration(0)
+	if !g.answerAt.IsZero() {
+		reasoning = g.actionAt.Sub(g.answerAt)
+	}
+	callback := g.onAction
+	g.mu.Unlock()
+	if callback != nil {
+		callback(action, reasoning)
+	}
+}
+
+func (g *responseStartGuard) performance() (time.Duration, time.Duration) {
+	if g == nil {
+		return 0, 0
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.sentAt.IsZero() || g.answerAt.IsZero() {
+		return 0, 0
+	}
+	start := responseElapsed(g.sentAt, g.answerAt)
+	if g.actionAt.IsZero() {
+		return start, 0
+	}
+	return start, max(start, responseElapsed(g.sentAt, g.actionAt))
+}
+
+func (g *responseStartGuard) answered() {
+	g.mu.Lock()
+	if g.stopped {
+		g.mu.Unlock()
+		return
+	}
+	g.answerAt = time.Now()
+	g.stopped = true
+	if g.timer != nil {
+		g.timer.Stop()
+	}
+	latency, callback := responseElapsed(g.sentAt, g.answerAt), g.onAnswer
+	g.mu.Unlock()
+	if callback != nil {
+		callback(latency)
+	}
+}
+
+func (g *responseStartGuard) latency() time.Duration {
+	if g == nil {
+		return 0
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.sentAt.IsZero() || g.answerAt.IsZero() {
+		return 0
+	}
+	return responseElapsed(g.sentAt, g.answerAt)
+}
+
+// accept trains timing only after the opening response passed validation.
+func (g *responseStartGuard) accept() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	if g.accepted || g.sentAt.IsZero() || g.answerAt.IsZero() {
+		g.mu.Unlock()
+		return
+	}
+	g.accepted = true
+	latency, callback := responseElapsed(g.sentAt, g.answerAt), g.onAccept
+	g.mu.Unlock()
+	if callback != nil {
+		callback(latency)
+	}
+}
+
+func (g *responseStartGuard) err() error {
+	g.mu.Lock()
+	limit := g.limit
+	g.mu.Unlock()
+	if limit > 0 && limit < time.Second {
+		return fmt.Errorf("%w after %s", errResponseStartTimeout, limit.Round(time.Millisecond))
+	}
+	return fmt.Errorf("%w after %s", errResponseStartTimeout, limit.Round(time.Second))
 }
 
 func (g *responseStartGuard) started() {
-	g.once.Do(func() { g.timer.Stop() })
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.stopped = true
+	if g.timer != nil {
+		g.timer.Stop()
+	}
+}
+
+func (g *responseStartGuard) arm(limit time.Duration) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.stopped {
+		return
+	}
+	g.limit = limit
+	g.sentAt = time.Now()
+	if g.onSend != nil {
+		g.onSend()
+	}
+	if g.timer != nil {
+		g.timer.Stop()
+	}
+	g.timer = time.AfterFunc(limit, g.timeout)
 }
 
 func (g *responseStartGuard) timeout() {
-	g.once.Do(func() {
-		g.timedOut.Store(true)
-		g.cancel()
-	})
+	g.mu.Lock()
+	if g.stopped {
+		g.mu.Unlock()
+		return
+	}
+	g.stopped = true
+	g.timedOut.Store(true)
+	g.mu.Unlock()
+	g.cancel()
 }
 
 type guardedResponseBody struct {
 	io.ReadCloser
-	guard *responseStartGuard
+	guard          *responseStartGuard
+	progress       *streamProgress
+	actionProgress *streamProgress
+	onProgress     func()
+	success        bool
+	hasBody        bool
+	history        *responseHistoryAttempt
+	idle           *streamIdleGuard
+	idleProgress   *streamProgress
+	streamDone     bool
 }
 
 func (b *guardedResponseBody) Read(p []byte) (int, error) {
+	if b.streamDone {
+		return 0, io.EOF
+	}
 	n, err := b.ReadCloser.Read(p)
-	b.guard.started()
+	if b.idle != nil && b.idle.timedOut.Load() {
+		return 0, errStreamIdleTimeout
+	}
+	// Headers came in time but the first byte of the answer did not: report the
+	// timeout, not the cancellation it caused.
+	if b.guard.timedOut.Load() {
+		return 0, b.guard.err()
+	}
+	if n > 0 && b.success {
+		if b.history != nil {
+			b.history.writer.Write(p[:n])
+		}
+		if b.idleProgress != nil {
+			before := b.idleProgress.activity
+			if progressErr := b.idleProgress.feed(p[:n]); progressErr != nil {
+				return 0, progressErr
+			}
+			if b.idleProgress.activity > before {
+				b.idle.progress()
+			}
+			b.streamDone = b.idleProgress.complete
+		}
+		b.hasBody = true
+		if b.progress == nil {
+			// Buffered responses become usable when their complete body arrives.
+		} else if progressErr := b.progress.feed(p[:n]); progressErr != nil {
+			b.guard.started()
+			return 0, progressErr
+		} else if b.progress.answer {
+			b.guard.answered()
+			if b.onProgress != nil {
+				b.onProgress()
+			}
+		}
+		if b.progress == nil {
+		} else if b.actionProgress != nil {
+			if actionErr := b.actionProgress.feed(p[:n]); actionErr == nil && b.actionProgress.answer {
+				b.guard.actionStarted()
+			}
+		}
+	}
+	if err == io.EOF && b.success && b.progress == nil && b.hasBody {
+		b.guard.answered()
+		b.guard.actionStarted()
+	}
+	if err != nil || !b.success {
+		b.guard.started()
+		b.idle.close()
+	}
 	return n, err
 }
 
+func responseGuard(resp *http.Response) *responseStartGuard {
+	if body, ok := resp.Body.(*guardedResponseBody); ok {
+		return body.guard
+	}
+	return nil
+}
+
 func (b *guardedResponseBody) Close() error {
+	b.idle.close()
 	b.guard.started()
 	b.guard.cancel()
 	return b.ReadCloser.Close()
 }
 
+// responseStartSeconds is how long an attempt may take to start answering. The
+// clock runs from the first byte sent and covers uploading the body and the
+// provider reading it, so a large request (a long agent history, screenshots)
+// gets one more second per 64 KiB, up to the configured maximum.
+func responseStartSeconds(base int, contentLength int64) int {
+	if base < 1 {
+		base = 20
+	}
+	seconds := base
+	if contentLength > 0 {
+		seconds += int(contentLength / (64 << 10))
+	}
+	if seconds > 120 {
+		seconds = 120
+	}
+	if seconds < base {
+		seconds = base
+	}
+	return seconds
+}
+
+// errResponseStartTimeout marks an upstream that did not start answering in
+// time. With a huge prompt that says more about the prompt than the endpoint.
+var errResponseStartTimeout = errors.New("response start timeout")
+
+// largeRequestBytes is where a request is big enough (a long agent history,
+// screenshots) that a slow start is no evidence against the endpoint.
+var largeRequestBytes = 64 << 10
+
+func (p *Proxy) responseStartTimeout(req *http.Request) (time.Duration, error) {
+	timeout := p.adaptiveStartTimeout(req, req.ContentLength)
+	// A vision fallback must start answering within the request's fallback
+	// budget; once it has started, the answer is never cut.
+	if deadline, ok := req.Context().Value(responseStartDeadlineKey{}).(time.Time); ok {
+		if left := max(time.Until(deadline), visionAttemptFloor); left < timeout {
+			timeout = left
+		}
+	}
+	if deadline, ok := tierDeadline(req); ok {
+		left := time.Until(deadline)
+		if left <= 0 {
+			return 0, errResponseStartTimeout
+		}
+		timeout = min(timeout, left)
+	}
+	if deadline, ok := upstreamStartDeadline(req); ok {
+		left := time.Until(deadline)
+		if left <= 0 {
+			return 0, errResponseStartTimeout
+		}
+		timeout = min(timeout, left)
+	}
+	return timeout, nil
+}
+
+type responseStartGuardKey struct{}
+
 func (p *Proxy) doWithResponseStartTimeout(req *http.Request, useProxy bool) (*http.Response, error) {
-	seconds := p.Cfg.Get().Hitchance.ResponseStartTimeoutSeconds
-	if seconds < 1 {
-		seconds = 20
+	timeout, err := p.responseStartTimeout(req)
+	if err != nil {
+		return nil, err
 	}
 	ctx, cancel := context.WithCancel(req.Context())
-	req = req.WithContext(ctx)
-	guard := &responseStartGuard{cancel: cancel}
-	guard.timer = time.AfterFunc(time.Duration(seconds)*time.Second, guard.timeout)
-	resp, err := p.httpClientFor(useProxy).Do(req)
+	guard := &responseStartGuard{cancel: cancel, limit: timeout}
+	if route, ok := req.Context().Value(startRouteKey{}).(startRoute); ok && route.up != nil && route.model != "" {
+		observation := responseObservation(req)
+		guard.onSend = observation.sent
+		guard.onAccept = func(latency time.Duration) {
+			p.acceptKeyResponse(observation, latency)
+			if p.Health != nil && p.currentUpstream(route.up) != nil {
+				p.Health.RecordLatency(route.up, route.model, latency)
+			}
+		}
+		guard.onAnswer = func(latency time.Duration) {
+			p.trace(req, "upstream.answer_start", map[string]any{"upstream_id": route.up.ID, "model": route.model, "start_latency_ms": latency.Milliseconds(), "start_budget_ms": timeout.Milliseconds()})
+		}
+		guard.onAction = func(latency, reasoning time.Duration) {
+			p.trace(req, "upstream.action_start", map[string]any{"upstream_id": route.up.ID, "model": route.model, "action_start_latency_ms": latency.Milliseconds(), "reasoning_wait_ms": reasoning.Milliseconds()})
+		}
+	}
+	req = req.WithContext(context.WithValue(ctx, responseStartGuardKey{}, guard))
+	client := p.httpClientFor(req.Context(), useProxy)
+	guard.arm(timeout)
+	resp, err := p.providerHTTPDo(client, req)
 	if err != nil {
 		guard.started()
 		cancel()
 		if guard.timedOut.Load() {
-			return nil, fmt.Errorf("response start timeout after %ds", seconds)
+			return nil, guard.err()
 		}
 		return nil, err
 	}
-	resp.Body = &guardedResponseBody{ReadCloser: resp.Body, guard: guard}
+	history := responseHistoryOf(req.Context())
+	history.begin(resp)
+	body := &guardedResponseBody{ReadCloser: resp.Body, guard: guard, success: resp.StatusCode >= 200 && resp.StatusCode < 300, history: history}
+	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") && (resp.Header.Get("Content-Encoding") == "" || strings.EqualFold(resp.Header.Get("Content-Encoding"), "identity")) {
+		body.progress = &streamProgress{}
+		body.actionProgress = &streamProgress{actionOnly: true}
+		seconds := p.Cfg.Get().Routing.StreamIdleTimeoutSeconds
+		if seconds <= 0 {
+			seconds = 60
+		}
+		body.idle = &streamIdleGuard{limit: time.Duration(seconds) * time.Second, cancel: cancel}
+		body.idleProgress = &streamProgress{continuous: true}
+		if req.Context().Value(parallelVisitKey{}) != nil {
+			route, _ := req.Context().Value(startRouteKey{}).(startRoute)
+			visit, _ := req.Context().Value(credentialVisitKey{}).(providerVisit)
+			body.progress.models = []string{route.model, visit.model}
+			body.progress.strictModel = exactRequestedModel(req) != ""
+			if progress, ok := req.Context().Value(parallelProgressKey{}).(*parallelProgress); ok {
+				body.onProgress = progress.ready
+			}
+		}
+	}
+	resp.Body = body
 	return resp, nil
 }
 
@@ -1134,13 +1699,21 @@ var hopHeaders = map[string]bool{
 // are scrubbed and a neutral official User-Agent is set instead; credential
 // headers stay under the control of the per-upstream auth mode below.
 func (p *Proxy) buildUpstreamRequest(up *config.Upstream, typ string, r *http.Request, body []byte, url, upstreamKey string, sanitize *antigravity) (*http.Request, error) {
+	if openCodeEndpoint(url) || p.providerSessionRequired(up) {
+		prepared, err := withProviderSession(r, body, requestSessionScope(r))
+		if err != nil {
+			return nil, err
+		}
+		r = prepared
+	}
+	r = withStartRoute(r, up, modelFromBody(body))
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, url, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	// full header passthrough (minus hop-by-hop)
 	for k, vs := range r.Header {
-		if hopHeaders[textproto.CanonicalMIMEHeaderKey(k)] {
+		if hopHeaders[textproto.CanonicalMIMEHeaderKey(k)] || strings.EqualFold(k, "X-Aisense-Routing") || strings.EqualFold(k, "X-Aisense-Session") {
 			continue
 		}
 		for _, v := range vs {
@@ -1151,15 +1724,24 @@ func (p *Proxy) buildUpstreamRequest(up *config.Upstream, typ string, r *http.Re
 		scrubClientHeaders(req.Header)
 		req.Header.Set("User-Agent", officialUserAgent)
 	}
-	if shouldNormalizeUserAgent(req) {
-		// Some upstreams fronted by Cloudflare (notably OpenCode Go) reject Go's
-		// default transport fingerprint and common script UAs with 1010. Use a
-		// normal OpenAI SDK UA only for that upstream/fingerprint class.
+	if openCodeEndpoint(req.URL.String()) || p.providerSessionRequired(up) {
+		req, err = openCodeHeaders(req, body)
+		if err != nil {
+			return nil, err
+		}
+	} else if ua := req.Header.Get("User-Agent"); ua == "" || isGenericScriptUserAgent(ua) {
+		// Retain the existing SDK default for other upstreams and replace
+		// generic script User-Agents (e.g. Python-urllib, curl, Go-http-client)
+		// that Cloudflare-fronted upstreams reject with Error 1010.
 		req.Header.Set("User-Agent", "OpenAI/Python 1.99.0")
 	}
 	if req.Header.Get("Accept") == "" {
 		req.Header.Set("Accept", "application/json")
 	}
+	// aisense reads every answer it may act on — error bodies, usage, reasoning,
+	// the conversation log — so it asks for plain bytes. Passing the client's
+	// "gzip" on made DashScope answer a compressed 400 that no rule could read.
+	req.Header.Set("Accept-Encoding", "identity")
 	// credential handling per auth mode
 	switch authMode(up) {
 	case "passthrough":
@@ -1189,7 +1771,7 @@ func (p *Proxy) buildUpstreamRequest(up *config.Upstream, typ string, r *http.Re
 				req.Header.Set("Authorization", "Bearer "+upstreamKey)
 			}
 		}
-		// empty key pool + swap -> passthrough (web/cookie providers)
+		// Cookie/web providers use explicit passthrough authentication.
 	}
 	if typ == "anthropic" && req.Header.Get("Anthropic-Version") == "" {
 		req.Header.Set("Anthropic-Version", "2023-06-01")
@@ -1206,6 +1788,8 @@ func (p *Proxy) buildUpstreamRequest(up *config.Upstream, typ string, r *http.Re
 // client (caller decides after failover logic). Streams commit to w
 // immediately once data starts flowing.
 func (p *Proxy) forwardNative(up *config.Upstream, typ, prefix string, r *http.Request, body []byte, capture *bytes.Buffer, w http.ResponseWriter, upstreamKey string, san *antigravity) (*forwardResult, error) {
+	body = p.prepareImplicitOutputBudget(up, typ, body, upstreamKey)
+	body = p.prepareCompletionTokens(up, typ, body)
 	url := upstreamURL(up.BaseURL, prefix, r.URL.Path)
 	if r.URL.RawQuery != "" {
 		url += "?" + r.URL.RawQuery
@@ -1215,40 +1799,45 @@ func (p *Proxy) forwardNative(up *config.Upstream, typ, prefix string, r *http.R
 		if err != nil {
 			return nil, err
 		}
-		p.trace(r, "upstream.request", map[string]any{
-			"upstream_id": up.ID, "auth_mode": authMode(up), "method": req.Method,
-			"url": p.Debug.URL(req.URL.String()), "headers": p.Debug.Headers(req.Header),
-			"body": p.Debug.Body(body, req.Header.Get("Content-Type")),
-		})
 		return p.doWithResponseStartTimeout(req, up.UseProxy)
 	}
 	resp, err := doOnce(url)
 	if err != nil {
-		p.trace(r, "upstream.error", map[string]any{
-			"upstream_id": up.ID, "method": r.Method, "url": p.Debug.URL(url), "error": err.Error(),
-			"input": p.Debug.Body(body, r.Header.Get("Content-Type")),
-		})
 		return nil, err
 	}
 	defer resp.Body.Close()
-	p.trace(r, "upstream.response", map[string]any{
-		"upstream_id": up.ID, "status": resp.StatusCode, "headers": p.Debug.Headers(resp.Header),
-	})
 
 	streaming := isStreaming(body)
-	fr := &forwardResult{status: resp.StatusCode, header: resp.Header.Clone()}
+	op := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, prefix), "/")
+	fr := &forwardResult{status: resp.StatusCode, header: resp.Header.Clone(), startGuard: responseGuard(resp)}
 
 	if !streaming {
-		fr.body, err = io.ReadAll(resp.Body)
+		fr.body, err = io.ReadAll(io.LimitReader(resp.Body, maxBufferedUpstreamBody+1))
+		if err == nil && len(fr.body) > maxBufferedUpstreamBody {
+			return nil, fmt.Errorf("upstream response exceeds %d bytes", maxBufferedUpstreamBody)
+		}
 		resp.Body.Close()
+		fr.decode()
 		if san != nil {
 			fr.body = san.restoreResponse(fr.body)
 		}
-		if fr.status >= 200 && fr.status < 300 && hasLogicalErrorEnvelope(fr.body) {
+		success := fr.status >= 200 && fr.status < 300
+		notice, canned := "", false
+		if success {
+			notice, canned = cannedReply(resp.Header.Get("Content-Type"), fr.body, len(body))
+		}
+		switch {
+		case success && hasLogicalErrorEnvelope(fr.body):
 			fr.status = logicalErrorStatus(fr.body)
-			p.trace(r, "upstream.logical_error", map[string]any{"upstream_id": up.ID, "status": fr.status, "body": p.Debug.Body(fr.body, resp.Header.Get("Content-Type"))})
-		} else {
-			p.trace(r, "upstream.response_body", map[string]any{"upstream_id": up.ID, "body": p.Debug.Body(fr.body, resp.Header.Get("Content-Type"))})
+		case canned:
+			fr = cannedFailure(fr.header, notice, typ)
+		default:
+			if invalid := invalidSuccessfulAnswer(fr, typ); invalid != nil {
+				fr, success = invalid, false
+			}
+			if success {
+				fitAnswer(op, false, fr)
+			}
 		}
 		fr = p.autofixHTTPS(up, prefix, r, body, fr, doOnce)
 		if capture != nil {
@@ -1258,18 +1847,29 @@ func (p *Proxy) forwardNative(up *config.Upstream, typ, prefix string, r *http.R
 	}
 
 	// Streaming requests sometimes receive a normal JSON response. Buffer it
-	// completely so a top-level error envelope cannot masquerade as HTTP 200.
+	// completely so a top-level error envelope cannot masquerade as HTTP 200,
+	// and send a real answer on as the stream the client asked for.
 	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
 	if fr.status < 300 && !strings.Contains(contentType, "text/event-stream") {
-		fr.body, err = io.ReadAll(resp.Body)
+		fr.body, err = io.ReadAll(io.LimitReader(resp.Body, maxBufferedUpstreamBody+1))
+		if err == nil && len(fr.body) > maxBufferedUpstreamBody {
+			return nil, fmt.Errorf("upstream response exceeds %d bytes", maxBufferedUpstreamBody)
+		}
+		fr.decode()
 		if san != nil {
 			fr.body = san.restoreResponse(fr.body)
 		}
 		if hasLogicalErrorEnvelope(fr.body) {
 			fr.status = logicalErrorStatus(fr.body)
-			p.trace(r, "upstream.logical_error", map[string]any{"upstream_id": up.ID, "status": fr.status, "body": p.Debug.Body(fr.body, contentType)})
+		} else if notice, ok := cannedReply(contentType, fr.body, len(body)); ok {
+			fr = cannedFailure(fr.header, notice, typ)
 		} else {
-			p.trace(r, "upstream.response_body", map[string]any{"upstream_id": up.ID, "status": fr.status, "body": p.Debug.Body(fr.body, contentType)})
+			if invalid := invalidSuccessfulAnswer(fr, typ); invalid != nil {
+				fr = invalid
+			}
+			if fr.status >= 200 && fr.status < 300 {
+				fitAnswer(op, true, fr)
+			}
 		}
 		if capture != nil {
 			capture.Write(fr.body)
@@ -1277,15 +1877,48 @@ func (p *Proxy) forwardNative(up *config.Upstream, typ, prefix string, r *http.R
 		return fr, err
 	}
 
-	// For SSE, buffer the first complete data frame before committing. Error
-	// frames can then use the normal alias and upstream failover path.
-	reader := bufio.NewReader(resp.Body)
+	// For SSE, hold the opening of an answer back until it shows real content
+	// (streamhold.go), then buffer the first complete data frame before
+	// committing. Error events, notices and empty streams can then use the
+	// normal alias and upstream failover path.
+	var source io.Reader = resp.Body
+	if fr.status < 300 {
+		held, complete, rest, holdErr := holdStream(r.Context(), resp.Body)
+		if holdErr != nil {
+			return nil, holdErr
+		}
+		source = rest
+		if complete {
+			if hasLogicalErrorEnvelope(held) {
+				fr.body = held
+				fr.status = logicalErrorStatus(held)
+				if capture != nil {
+					capture.Write(fr.body)
+				}
+				return fr, nil
+			}
+			if notice, ok := cannedReply("text/event-stream", held, len(body)); ok {
+				return cannedFailure(fr.header, notice, typ), nil
+			}
+			if invalid := invalidSuccessfulAnswer(&forwardResult{status: fr.status, header: fr.header, body: held}, typ); invalid != nil {
+				return invalid, nil
+			}
+			if streamWithoutAnswer(held) {
+				return nil, errEmptyStream
+			}
+		}
+		if reason := invalidCompletionAnswer(fr.header.Get("Content-Type"), held); reason != "" {
+			return invalidAnswerResult(fr.header, reason, typ), nil
+		}
+	}
+	reader := bufio.NewReader(source)
 	first, readErr := readFirstSSEFrame(reader, 64<<10)
 	if fr.status >= 300 {
-		rest, _ := io.ReadAll(reader)
-		first = append(first, rest...)
-		fr.body = first
-		p.trace(r, "upstream.response_body", map[string]any{"upstream_id": up.ID, "status": fr.status, "body": p.Debug.Body(first, resp.Header.Get("Content-Type"))})
+		fr.body, err = appendBufferedUpstreamBody(first, reader)
+		if err != nil {
+			return nil, err
+		}
+		fr.decode()
 		fr = p.autofixHTTPS(up, prefix, r, body, fr, doOnce)
 		if capture != nil {
 			capture.Write(fr.body)
@@ -1293,10 +1926,11 @@ func (p *Proxy) forwardNative(up *config.Upstream, typ, prefix string, r *http.R
 		return fr, nil
 	}
 	if hasLogicalErrorEnvelope(first) {
-		rest, _ := io.ReadAll(reader)
-		fr.body = append(first, rest...)
+		fr.body, err = appendBufferedUpstreamBody(first, reader)
+		if err != nil {
+			return nil, err
+		}
 		fr.status = logicalErrorStatus(fr.body)
-		p.trace(r, "upstream.logical_error", map[string]any{"upstream_id": up.ID, "status": fr.status, "body": p.Debug.Body(fr.body, contentType)})
 		if capture != nil {
 			capture.Write(fr.body)
 		}
@@ -1308,21 +1942,27 @@ func (p *Proxy) forwardNative(up *config.Upstream, typ, prefix string, r *http.R
 		}
 		return nil, readErr
 	}
+	if reason := invalidCompletionAnswer(fr.header.Get("Content-Type"), first); reason != "" {
+		return invalidAnswerResult(fr.header, reason, typ), nil
+	}
+	capturedWire := streamCaptureOf(w)
+	streamCompleted := func() bool {
+		return capturedWire != nil && streamTerminalReportOf(capturedWire.captured()).complete
+	}
 	// Commit once. Every incomplete exit must bypass success revalidation;
-	// cancellation may happen even when the last buffered read reports EOF.
+	// cancellation may happen even when the last buffered read reports EOF,
+	// except when the client closed the connection AFTER already receiving the
+	// complete terminal SSE frame (e.g. OpenAI Python SDK closing on [DONE]).
+	fr.startGuard.accept()
 	fr.committed = true
 	defer func() {
-		if r.Context().Err() != nil {
+		if r.Context().Err() != nil && !streamCompleted() {
 			fr.streamFailed = true
 		}
 	}()
 	copyHeader(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 	fl := w.(http.Flusher)
-	streamLog := &debuglog.Stream{Logger: p.Debug, Emit: func(body any) {
-		p.trace(r, "upstream.stream_chunk", map[string]any{"upstream_id": up.ID, "body": body})
-	}}
-	defer streamLog.Close()
 	// Antigravity-backed routes: SSE is remapped through a line-buffered,
 	// JSON-aware transformer (neutral tool names back to client names) while
 	// keeping the existing flush/backpressure/cancellation behavior.
@@ -1335,7 +1975,6 @@ func (p *Proxy) forwardNative(up *config.Upstream, typ, prefix string, r *http.R
 		if len(b) == 0 {
 			return true
 		}
-		streamLog.Write(b)
 		if capture != nil && capture.Len() < 2<<20 {
 			capture.Write(b)
 		}
@@ -1359,16 +1998,125 @@ func (p *Proxy) forwardNative(up *config.Upstream, typ, prefix string, r *http.R
 	}
 	if len(first) > 0 {
 		if !emit(first) {
+			fr.startGuard.accept()
 			fr.committed = true
 			return fr, nil
 		}
+	}
+	// A stream that ends without its protocol terminator (socket closed,
+	// read timed out, error event) is a cut, not a completion. Once the
+	// client already received model output, try one continuation on the same
+	// upstream/model, then close with a synthesized terminator so the client
+	// records a finished reply instead of waiting on a half-open stream
+	// (stream_resume.go).
+	//
+	// A deliberate local cancellation (server shutdown, parallel loser) is
+	// not a cut: it closes the connection as it always did.
+	finishBroken := func() bool {
+		if capturedWire == nil || fl == nil {
+			return false
+		}
+		if r.Context().Err() != nil {
+			return false
+		}
+		captured := capturedWire.captured()
+		if len(bytes.TrimSpace(captured)) == 0 {
+			return false
+		}
+		if streamTerminalReportOf(captured).complete {
+			return false
+		}
+		proto := wireProtocolFromFormat(typ)
+		if !streamWireConsistent(captured, proto) {
+			return false
+		}
+		return p.resumeOrTerminate(w, fl, r.Context(), up, typ, prefix, r, body, captured, proto, upstreamKey)
 	}
 	if readErr != nil {
 		if readErr != io.EOF {
 			fr.streamFailed = true
 			p.trace(r, "upstream.read_error", map[string]any{"error": readErr.Error()})
+			flushTail()
+			// A read failure mid-stream is a cut: resume or close cleanly.
+			finishBroken()
+			fr.startGuard.accept()
+			fr.committed = true
+			return fr, errStreamBroken
 		}
 		flushTail()
+		finishBroken()
+		fr.startGuard.accept()
+		fr.committed = true
+		return fr, nil
+	}
+	isSSE := strings.Contains(strings.ToLower(fr.header.Get("Content-Type")), "text/event-stream") &&
+		(fr.header.Get("Content-Encoding") == "" || strings.EqualFold(fr.header.Get("Content-Encoding"), "identity"))
+	if isSSE {
+		sseReader := newSSEFrameReader(reader)
+		continueOnLength := !requestExplicitSmallMaxTokens(body) && streamResumeAllowed(r.Context())
+		truncatedLength := false
+		for {
+			frame, rerr := sseReader.next()
+			if len(frame) > 0 {
+				if frameIsStreamError(frame) {
+					// Never forward a mid-stream error event to a client that
+					// already has partial output; seamlessly resume instead,
+					// while still marking fr.streamFailed so the faulty
+					// upstream is penalized for subsequent requests.
+					fr.streamFailed = true
+					p.trace(r, "upstream.stream_error_frame", map[string]any{"upstream_id": up.ID})
+					flushTail()
+					finishBroken()
+					fr.startGuard.accept()
+					fr.committed = true
+					return fr, errStreamBroken
+				}
+				if continueOnLength && frameIsLengthFinish(frame) {
+					truncatedLength = true
+					if stripped, ok := stripLengthFinishFromFrame(frame); ok {
+						if !emit(stripped) {
+							break
+						}
+					}
+					if rerr != nil {
+						flushTail()
+						finishBroken()
+						break
+					}
+					continue
+				}
+				if truncatedLength && streamTerminalReportOf(frame).complete {
+					// Suppress [DONE] after premature finish_reason="length"
+					// and seamlessly continue the response via finishBroken().
+					p.trace(r, "upstream.length_truncation_resume", map[string]any{"upstream_id": up.ID})
+					flushTail()
+					finishBroken()
+					break
+				}
+				if !emit(frame) {
+					break
+				}
+				tapLiveStreamFrame(frame)
+			}
+			if rerr != nil {
+				if rerr != io.EOF {
+					if r.Context().Err() != nil && streamCompleted() {
+						break
+					}
+					fr.streamFailed = true
+					p.trace(r, "upstream.read_error", map[string]any{"error": rerr.Error()})
+					flushTail()
+					finishBroken()
+					fr.startGuard.accept()
+					fr.committed = true
+					return fr, errStreamBroken
+				}
+				flushTail()
+				finishBroken()
+				break
+			}
+		}
+		fr.startGuard.accept()
 		fr.committed = true
 		return fr, nil
 	}
@@ -1382,45 +2130,39 @@ func (p *Proxy) forwardNative(up *config.Upstream, typ, prefix string, r *http.R
 		}
 		if rerr != nil {
 			if rerr != io.EOF {
+				if r.Context().Err() != nil && streamCompleted() {
+					break
+				}
 				fr.streamFailed = true
 				p.trace(r, "upstream.read_error", map[string]any{"error": rerr.Error()})
+				flushTail()
+				finishBroken()
+				fr.startGuard.accept()
+				fr.committed = true
+				return fr, errStreamBroken
 			}
+			flushTail()
+			finishBroken()
 			break
 		}
 	}
-	flushTail()
+	fr.startGuard.accept()
 	fr.committed = true
 	return fr, nil
 }
 
-func (p *Proxy) upstreamKeyOrder(up *config.Upstream, model string, ignoreCooldown bool) []string {
+func (p *Proxy) upstreamKeyOrder(up *config.Upstream, model string, targets ...*targetQueueRequest) []string {
 	keys := config.NormalizeAPIKeys(up.APIKeys)
-	ready := func(key string) bool {
-		if up.KeyModelBlocked(key, model) {
-			return false
-		}
-		if !p.hitchanceEnabled() {
-			return true
-		}
-		if ignoreCooldown {
-			return !up.HitchanceQuarantined(key, model)
-		}
-		return up.HitchanceReady(key, model, time.Now())
+	if authMode(up) != "swap" {
+		keys = []string{""}
 	}
-	if authMode(up) != "swap" || len(keys) == 0 {
-		if !ready("") {
-			return nil
-		}
-		return []string{""}
-	}
-	usable := keys[:0]
+	usable := make([]string, 0, len(keys))
 	for _, key := range keys {
-		if ready(key) {
+		if p.keyReady(up, key, model, targets...) {
 			usable = append(usable, key)
 		}
 	}
-	keys = usable
-	if len(keys) == 0 {
+	if len(usable) == 0 {
 		return nil
 	}
 	p.upstreamKeyMu.Lock()
@@ -1433,33 +2175,17 @@ func (p *Proxy) upstreamKeyOrder(up *config.Upstream, model string, ignoreCooldo
 		state = &upstreamKeyPoolState{identity: keyPoolIdentity(up), cooldown: map[string]time.Time{}}
 		p.upstreamKeys[up.ID] = state
 	}
-	start := int(state.cursor % uint64(len(keys)))
+	offset := int(state.cursor % uint64(len(usable)))
 	state.cursor++
-	now := time.Now()
-	ordered := make([]string, 0, len(keys))
-	for i := 0; i < len(keys); i++ {
-		key := keys[(start+i)%len(keys)]
-		if !p.hitchanceEnabled() {
-			ordered = append(ordered, key)
-			continue
-		}
-		until := state.cooldown[key]
-		if ignoreCooldown || until.IsZero() || !until.After(now) {
-			delete(state.cooldown, key)
-			ordered = append(ordered, key)
-			continue
-		}
-	}
-	return ordered
+	return append(usable[offset:], usable[:offset]...)
 }
 
 func (p *Proxy) markUpstreamKeyFailure(up *config.Upstream, key string, status int, header http.Header) {
-	if key == "" {
-		return
-	}
 	duration := 5 * time.Minute
 	if status == http.StatusTooManyRequests {
 		duration = retryAfterCooldown(header)
+	} else if status == http.StatusPaymentRequired && header.Get("Retry-After") != "" {
+		duration = max(duration, retryAfterCooldown(header))
 	}
 	p.upstreamKeyMu.Lock()
 	defer p.upstreamKeyMu.Unlock()
@@ -1471,145 +2197,84 @@ func (p *Proxy) markUpstreamKeyFailure(up *config.Upstream, key string, status i
 		state = &upstreamKeyPoolState{identity: keyPoolIdentity(up), cooldown: map[string]time.Time{}}
 		p.upstreamKeys[up.ID] = state
 	}
-	state.cooldown[key] = time.Now().Add(duration)
-}
-
-func (p *Proxy) markUpstreamKeySuccess(up *config.Upstream, key string) {
-	if key == "" {
-		return
-	}
-	p.upstreamKeyMu.Lock()
-	defer p.upstreamKeyMu.Unlock()
-	if !p.keyPoolSnapshotCurrent(up) {
-		return
-	}
-	if state := p.upstreamKeys[up.ID]; state != nil && state.identity == keyPoolIdentity(up) {
-		delete(state.cooldown, key)
+	until := time.Now().Add(duration)
+	if until.After(state.cooldown[key]) {
+		state.cooldown[key] = until
 	}
 }
 
-// forwardOnce retries keys only when Hitchance classifies a scoped failure.
+// forwardOnce tries ready credentials within one provider startup allowance,
+// including account-specific catalog failures and transient provider errors.
 func (p *Proxy) forwardOnce(up *config.Upstream, typ, prefix string, r *http.Request, body []byte, capture *bytes.Buffer, w http.ResponseWriter) (*forwardResult, error) {
 	model := modelFromBody(body)
 	if model == "" {
 		model = r.URL.Query().Get("model")
 	}
-	unavailable := func() *forwardResult {
-		fr := conversionFailure(typ, 503, fmt.Errorf("no ready keys for this model (blocked or cooling down)"))
-		fr.hitchance = hitchance.Decision{Action: "demote", Scope: "model", Category: "cooling"}
-		return fr
-	}
-	// Refresh before every raw-model attempt, not only at candidate selection.
-	up = p.currentHitchanceUpstream(up)
+	r = p.withUpstreamStartBudget(withStartRoute(r, up, model), len(body))
+	up = p.currentUpstream(up)
 	if up == nil {
-		return unavailable(), nil
+		return credentialsUnavailable(typ), nil
 	}
-	ignoreCooldown := false
-	if lastResort(r) && len(p.upstreamKeyOrder(up, model, false)) == 0 && !p.askedToWait(up, model) {
-		// Everything here is cooling for a reason we may test: ask anyway, but
-		// at most one probe per upstream and model family every probeInterval.
-		ignoreCooldown = p.mayProbe(up, model)
+	keys := p.upstreamKeyOrder(up, model, requestTargetQueue(r))
+	keys = p.filterVisitCredentials(r, up, model, keys)
+	keys = p.preferSuccessfulCredential(typ, model, up, keys)
+	keys = requestAttempts(r).orderCredentials(up, model, keys)
+	if visit, ok := r.Context().Value(credentialVisitKey{}).(providerVisit); ok && visit.pass != nil && len(keys) > 1 {
+		keys = keys[:1]
 	}
-	keys := p.upstreamKeyOrder(up, model, ignoreCooldown)
 	if len(keys) == 0 {
-		return unavailable(), nil
+		p.waitForCredentialRelease(up, model, requestAttempts(r))
+		return credentialsUnavailable(typ), nil
 	}
 	var last *forwardResult
 	for i, key := range keys {
 		if err := r.Context().Err(); err != nil {
 			return nil, err
 		}
-		attempt := p.currentHitchanceUpstream(up)
+		if tierExpired(r) || upstreamStartExpired(r) {
+			break
+		}
+		attempt := p.currentUpstream(up)
 		if attempt == nil {
 			break
 		}
-		if !p.hitchanceKeyReady(attempt, key, model, ignoreCooldown) {
+		if !p.keyReady(attempt, key, model, requestTargetQueue(r)) {
+			p.waitForCredentialRelease(attempt, model, requestAttempts(r))
 			continue
 		}
-		attempt = p.applySchemeHeal(attempt)
-		fr, err := p.forwardOnceWithKey(attempt, typ, prefix, r, body, capture, w, key)
-		if fr != nil {
-			fr.usedKey = key
-		}
-		if err != nil && schemeMismatchError(err) {
-			// The configured URL scheme and the server's protocol disagree.
-			// One retry over the opposite scheme, then remember it.
-			if healed := p.healSchemeAttempt(attempt); healed != nil {
-				p.trace(r, "transport.scheme_heal", map[string]any{"upstream_id": up.ID, "base_url": healed.BaseURL})
-				fr2, err2 := p.forwardOnceWithKey(healed, typ, prefix, r, body, capture, w, key)
-				if err2 == nil {
-					fr, err = fr2, nil
-					attempt = healed
-				}
-			}
-		}
+		fr, err := p.forwardCredential(attempt, typ, prefix, r, body, capture, w, model, key)
 		if err != nil {
-			if r.Context().Err() == nil {
-				p.observeUpstreamHealth(attempt, r, false)
-				p.recordAttempt(attempt, key, false)
+			if last != nil && errors.Is(err, errResponseStartTimeout) && upstreamStartExpired(r) {
+				requestAttempts(r).markEndpointUnresponsive(attempt)
+				return last, nil
 			}
-			return nil, err
-		}
-		last = fr
-		if err := r.Context().Err(); err != nil {
-			if fr.committed {
-				fr.streamFailed = true
-				return fr, nil
-			}
-			return nil, err
-		}
-		if fr.localFailure {
-			return fr, nil
-		}
-		if fr.committed && fr.streamFailed {
-			p.recordAttempt(attempt, key, false)
-			return fr, nil
-		}
-		if fr.status >= 200 && fr.status < 300 {
-			p.observeUpstreamHealth(attempt, r, true)
-			p.recordAttempt(attempt, key, true)
-			if err := p.Cfg.ObserveHitchance(attempt, key, model, hitchance.Decision{}); err != nil {
-				p.trace(r, "hitchance.persist_error", map[string]any{"upstream_id": up.ID})
-			}
-			p.markUpstreamKeySuccess(up, key)
-			return fr, nil
-		}
-		in := hitchance.Input{Status: fr.status, Body: fr.body, Header: fr.header}
-		if fr.upstreamEvidence != nil {
-			in = *fr.upstreamEvidence
-		}
-		in.UpstreamID, in.Model = up.ID, model
-		d := hitchance.Classify(p.Cfg.Get().Hitchance, in)
-		// No stored key exists in delegated/no-auth contexts. Match the
-		// persistence layer's non-destructive endpoint adaptation in metadata.
-		if d.Action != "" && d.Action != "ignore" && (authMode(attempt) != "swap" || key == "") {
-			if d.Scope == "key" {
-				d.Scope = "endpoint"
-			}
-			if d.Action == "delete" {
-				d.Action = "demote"
-			}
-		}
-		if d.Action != "" {
-			if d.Action != "ignore" {
-				p.observeUpstreamHealth(attempt, r, false)
-				p.recordAttempt(attempt, key, false)
-			}
-			fr.hitchance = d
-			p.trace(r, "hitchance.decision", map[string]any{"upstream_id": up.ID, "key_fingerprint": config.KeyFingerprint(key), "model": model, "rule_id": d.RuleID, "category": d.Category, "requested_action": d.Action, "scope": d.Scope, "cooldown_seconds": int(d.Cooldown.Seconds())})
-			if err := p.Cfg.ObserveHitchance(attempt, key, model, d); err != nil {
-				p.trace(r, "hitchance.persist_error", map[string]any{"upstream_id": up.ID})
-			}
-			if d.Action != "ignore" && (d.Scope == "key" || d.Scope == "model") && authMode(up) == "swap" && i < len(keys)-1 {
-				capture.Reset()
+			if r.Context().Err() == nil && (fr == nil || !fr.committed) && i < len(keys)-1 && !upstreamStartExpired(r) && !tierExpired(r) {
+				if capture != nil {
+					capture.Reset()
+				}
 				continue
 			}
+			return fr, err
+		}
+		if fr.cooling {
+			continue
+		}
+		last = fr
+		if fr.localFailure || fr.committed || fr.status >= 200 && fr.status < 300 || fr.visionRejected || retiredModel(fr) {
 			return fr, nil
+		}
+		if modelAccessDenied(fr) || nameRefused(fr) || modelDown(fr) || credentialFailure(fr) || transientUpstreamFailure(fr) {
+			if i < len(keys)-1 {
+				if capture != nil {
+					capture.Reset()
+				}
+				continue
+			}
 		}
 		return fr, nil
 	}
 	if last == nil {
-		last = unavailable()
+		last = credentialsUnavailable(typ)
 	}
 	return last, nil
 }
@@ -1625,8 +2290,7 @@ func (p *Proxy) autofixHTTPS(up *config.Upstream, prefix string, r *http.Request
 		!config.IsPlainHTTPOnHTTPS(string(fr.body)) {
 		return fr
 	}
-	d := hitchance.Classify(p.Cfg.Get().Hitchance, hitchance.Input{Status: fr.status, Body: fr.body, Header: fr.header, UpstreamID: up.ID, Model: modelFromBody(body)})
-	if r.Context().Err() != nil || d.Action == "" || d.Action == "ignore" {
+	if r.Context().Err() != nil {
 		return fr
 	}
 	httpsBase := config.HTTPSBaseFor(up.BaseURL)
@@ -1645,11 +2309,7 @@ func (p *Proxy) autofixHTTPS(up *config.Upstream, prefix string, r *http.Request
 		return fr
 	}
 	defer resp2.Body.Close()
-	b2, readErr := io.ReadAll(resp2.Body)
-	p.trace(r, "upstream.response", map[string]any{"upstream_id": up.ID, "status": resp2.StatusCode, "headers": p.Debug.Headers(resp2.Header), "body": p.Debug.Body(b2, resp2.Header.Get("Content-Type"))})
-	if readErr != nil {
-		p.trace(r, "upstream.read_error", map[string]any{"error": readErr.Error()})
-	}
+	b2, _ := io.ReadAll(io.LimitReader(resp2.Body, maxBufferedUpstreamBody+1))
 	if resp2.StatusCode >= 300 && config.IsPlainHTTPOnHTTPS(string(b2)) {
 		return fr // https side also reports the marker — leave the URL as is
 	}
@@ -1677,20 +2337,6 @@ func (p *Proxy) persistHTTPSFix(upID, fixedBase string) {
 	})
 }
 
-func shouldNormalizeUserAgent(req *http.Request) bool {
-	ua := req.Header.Get("User-Agent")
-	if ua == "" {
-		return true
-	}
-	host := strings.ToLower(req.URL.Hostname())
-	if host != "opencode.ai" {
-		return false
-	}
-	bad := strings.ToLower(ua)
-	return strings.Contains(bad, "go-http-client") || strings.Contains(bad, "python-urllib") ||
-		strings.Contains(bad, "aisense")
-}
-
 func authMode(up *config.Upstream) string {
 	if up.AuthMode != "" {
 		return up.AuthMode
@@ -1700,6 +2346,9 @@ func authMode(up *config.Upstream) string {
 
 func copyHeader(dst, src http.Header) {
 	for k, vs := range src {
+		if (strings.EqualFold(k, "X-Aisense-Routing") || strings.EqualFold(k, "X-Aisense-Requested-Model")) && dst.Get(k) != "" {
+			continue
+		}
 		for _, v := range vs {
 			dst.Add(k, v)
 		}
@@ -1876,17 +2525,21 @@ func rewriteModelInBody(body []byte, upstreamModel string) []byte {
 	if upstreamModel == "" {
 		return body
 	}
-	var m map[string]any
-	if json.Unmarshal(body, &m) != nil {
+	var rawDoc map[string]json.RawMessage
+	if json.Unmarshal(body, &rawDoc) != nil {
 		return body
 	}
-	cur, _ := m["model"].(string)
-	if cur == "" || cur == upstreamModel {
+	var cur string
+	if json.Unmarshal(rawDoc["model"], &cur) != nil || cur == "" || cur == upstreamModel {
 		return body
 	}
-	m["model"] = upstreamModel
-	next, err := json.Marshal(m)
+	encoded, err := json.Marshal(upstreamModel)
 	if err != nil {
+		return body
+	}
+	rawDoc["model"] = encoded
+	next, ok := marshalJSON(rawDoc)
+	if !ok {
 		return body
 	}
 	return next
@@ -1904,40 +2557,25 @@ func (p *Proxy) ServeAnthropic(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, typ string, errFn func(http.ResponseWriter, int, string, string)) {
-	body, bodyErr := io.ReadAll(io.LimitReader(r.Body, 256<<20))
-	if r.Body != nil {
-		r.Body.Close()
+	r = r.WithContext(context.WithValue(r.Context(), requestTypeKey{}, typ))
+	if p.Debug {
+		if traceFrom(r) == nil {
+			r = r.WithContext(context.WithValue(r.Context(), traceContextKey{}, &traceContext{id: newTraceID(), started: time.Now()}))
+		}
+		p.trace(r, "request.start", map[string]any{"type": typ, "method": r.Method, "path": r.URL.Path, "remote": r.RemoteAddr})
 	}
-	if p.Debug != nil {
-		trace := &traceContext{id: newTraceID(), started: time.Now()}
-		r = r.WithContext(context.WithValue(r.Context(), traceContextKey{}, trace))
-		writer := &traceResponseWriter{ResponseWriter: w, proxy: p, req: r}
-		w = writer
-		p.trace(r, "request.received", map[string]any{
-			"listener": typ, "method": r.Method, "url": p.Debug.URL(r.URL.String()),
-			"headers": p.Debug.Headers(r.Header), "body": p.Debug.Body(body, r.Header.Get("Content-Type")),
-		})
-		defer func() {
-			if writer.stream != nil {
-				writer.stream.Close()
-			}
-			if writer.conversationID != "" {
-				status := writer.status
-				if r.Context().Err() != nil {
-					status = 0
-				}
-				p.queueLastResponse(writer.conversationID, writer.conversationSeq, status, writer.Header().Get("Content-Type"), writer.responseBody.Bytes())
-			}
-			p.trace(r, "request.complete", map[string]any{
-				"status": writer.status, "bytes_out": writer.bytes, "bytes_in": len(body),
-				"attempts": trace.attempts, "selected_upstream": trace.selected,
-				"duration_ms": time.Since(trace.started).Milliseconds(),
-			})
-		}()
+	debugRec, debugWriter := p.newDebugCapture(w, r, typ)
+	if debugRec != nil {
+		r = r.WithContext(context.WithValue(r.Context(), debugCaptureKey{}, debugRec))
+		w = debugWriter
+		defer debugRec.finish(r)
 	}
-	if bodyErr != nil {
-		p.trace(r, "request.read_error", map[string]any{"error": bodyErr.Error()})
-	}
+	// Every streaming answer keeps a bounded copy of what the client has
+	// already received, so a mid-stream break can be resumed from that exact
+	// point (stream_resume.go).
+	capture := &streamCaptureWriter{ResponseWriter: w, max: maxCaptureBytes}
+	w = capture
+	r, _ = withStreamResume(r)
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -1945,14 +2583,39 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, typ string, errFn 
 
 	key := p.findKey(r)
 	if key == nil || !key.Enabled {
-		errFn(w, 401, "authentication_error", "invalid api key")
+		// A silent connection close looks like a stalled provider to agent
+		// clients. Return the same explicit HTTP error on real servers and
+		// test writers, without forwarding anything or disclosing a key.
+		// Authenticate BEFORE reading r.Body so unauthenticated callers cannot
+		// exhaust memory or disk by streaming up to 256 MiB request bodies.
+		message := "invalid api key"
+		if strings.TrimSpace(r.Header.Get("Authorization")) == "" && strings.TrimSpace(r.Header.Get("x-api-key")) == "" {
+			message = "missing api key"
+		}
+		p.trace(r, "request.authentication_failed", map[string]any{"status": http.StatusUnauthorized, "reason": message, "path": r.URL.Path, "remote": r.RemoteAddr})
+		w.Header().Set("Cache-Control", "no-store")
+		errFn(w, http.StatusUnauthorized, "authentication_error", message)
 		return
 	}
-	if writer, ok := w.(*traceResponseWriter); ok && p.Debug.LastResponseOnly() && p.Debug.Enabled() {
-		writer.conversationID = conversationID(body, key.ID)
-		writer.conversationSeq = p.touchConversation(writer.conversationID)
+	readStart := time.Now()
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 256<<20))
+	if r.Body != nil {
+		r.Body.Close()
 	}
-	p.trace(r, "request.authenticated", map[string]any{"key_id": key.ID})
+	if debugRec != nil {
+		debugRec.setInput(body)
+	}
+	if readDur := time.Since(readStart); readDur >= 500*time.Millisecond {
+		p.trace(r, "request.body_read", map[string]any{"bytes": len(body), "read_ms": readDur.Milliseconds()})
+	}
+	if p.hasProviderSessionUpstream() {
+		prepared, err := withProviderSession(r, body, key.Key)
+		if err != nil {
+			errFn(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return
+		}
+		r = prepared
+	}
 
 	model := modelFromBody(body)
 	if model == "" {
@@ -1988,176 +2651,203 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, typ string, errFn 
 		errFn(w, 400, "invalid_request_error", "model field is required")
 		return
 	}
+	rawRequestedModel := model
 	model = userModelName(model)
+	if debugRec != nil {
+		debugRec.setModel(model)
+	}
 	// Placeholder names ("free", "unknown", provider routers, ...) are removed
 	// from the catalog: they never route, so a client asking for one by name
-	// hears that immediately instead of burning the retry cycle budget.
+	// hears that immediately before attempting any upstream requests.
 	if modelalias.IsJunkName(model) {
 		errFn(w, 404, "not_found_error", "model "+model+" is not available")
 		return
+	}
+	routedRequest, routingErr := withExactRouting(r, model, len(p.Cfg.Get().ComboModels(model)) > 0)
+	if routingErr != nil {
+		errFn(w, http.StatusBadRequest, "invalid_request_error", routingErr.Error())
+		return
+	}
+	r = routedRequest
+	exact := exactRequestedModel(r) != ""
+	if exact {
+		w.Header().Set("X-Aisense-Routing", "exact")
+		w.Header().Set("X-Aisense-Requested-Model", model)
+		p.trace(r, "route.exact", map[string]any{"requested_model": model})
 	}
 	tierWalk := p.tierWalk(model, key)
 	if !allowedModel(key, model) && !anyAllowedModel(key, p.Cfg.Get().ComboModels(model)) && len(tierWalk) == 0 {
 		errFn(w, 403, "permission_error", "model "+model+" is not allowed for this api key")
 		return
 	}
-	// Built-in price tiers ("best" = most premium, "shit" = cheapest) and
+	if modelalias.IsTierName(model) && len(tierWalk) == 0 {
+		errFn(w, 503, "unavailable", modelUnavailableMsg(model))
+		return
+	}
+	var automatic []string
+	if !exact && (strings.HasSuffix(r.URL.Path, "/chat/completions") || strings.HasSuffix(r.URL.Path, "/messages")) {
+		automatic = p.automaticModelWalk(model, key)
+	}
+	var vplan *automaticVariantPlan
+	comboModels := p.Cfg.Get().ComboModels(model)
+	if !exact && len(tierWalk) == 0 {
+		if len(comboModels) > 0 {
+			vplan = p.buildAutomaticVariantComboPlan(r, model, comboModels, body, key)
+		} else {
+			vplan = p.buildAutomaticVariantPlan(r, rawRequestedModel, body, key)
+		}
+	}
+	if vplan != nil && len(vplan.attempts) > 0 {
+		r = r.WithContext(context.WithValue(r.Context(), automaticVariantPlanKey{}, vplan))
+		if len(comboModels) == 0 && (len(vplan.attempts) > 1 || !strings.EqualFold(vplan.attempts[0], model)) {
+			w.Header().Set("X-Aisense-Routing", "automatic")
+			w.Header().Set("X-Aisense-Requested-Model", model)
+		}
+	}
+	automaticFallbackExpanded := len(automatic) > 0
+	if len(automatic) > 0 {
+		if vplan == nil || len(vplan.attempts) == 0 {
+			tierWalk = automatic
+		}
+		r = r.WithContext(context.WithValue(r.Context(), automaticPreferenceKey{}, modelalias.FamilyKey(model)))
+		w.Header().Set("X-Aisense-Routing", "automatic")
+		w.Header().Set("X-Aisense-Requested-Model", model)
+	}
+	// Built-in tiers ("auto-best" = highest performing, "auto-cheap" = most cost-effective) and
 	// combos walk their models in order: the next one takes over as soon as
 	// no upstream can serve the current one.
 	attempts := tierWalk
 	tierExpanded := len(attempts) > 0
+	if vplan != nil && len(vplan.attempts) > 0 {
+		attempts = append([]string(nil), vplan.attempts...)
+		for _, alt := range automatic {
+			if vplan.ownsAttempt(alt) || modelalias.SameVariantRoot(alt, rawRequestedModel) {
+				continue
+			}
+			attempts = append(attempts, alt)
+		}
+		tierExpanded = false
+	}
 	if len(attempts) == 0 {
 		attempts = p.Cfg.Get().ComboModels(model)
 	}
 	if len(attempts) == 0 {
 		attempts = []string{model}
+	} else if vplan != nil && len(vplan.attempts) > 0 {
+		preview := vplan.attempts
+		if len(preview) > 12 {
+			preview = preview[:12]
+		}
+		p.trace(r, "route.automatic_variants", map[string]any{"requested_model": rawRequestedModel, "variant_count": len(vplan.attempts), "variants": preview})
+		if len(automatic) > 0 {
+			p.trace(r, "route.automatic_fallback", map[string]any{"requested_model": model, "models": attempts})
+		}
+	} else if len(automatic) > 0 {
+		p.trace(r, "route.automatic_fallback", map[string]any{"requested_model": model, "models": attempts})
 	} else if tierExpanded {
 		p.trace(r, "tier.expand", map[string]any{"tier": model, "models": attempts})
 	} else {
 		p.trace(r, "combo.expand", map[string]any{"combo": model, "models": attempts})
 	}
 	rateChecked := false
-	summary := &attemptSummary{}
-	policy := p.Cfg.Get().Hitchance
-	cycles := policy.RetryCycles
-	unlimited := policy.Enabled && cycles == 0
-	if cycles < 1 {
-		cycles = 1
+	summary := &attemptSummary{client: clientLabel(key), started: time.Now(), bytes: len(body), tpdEstimate: estimateRequestTokens(body)}
+	defer func() {
+		if rateChecked {
+			p.releaseTPDReservation(key.ID, summary.tpdEstimate)
+		}
+	}()
+	if p.Cfg.Get().Routing.QueueTargetRequests {
+		target := &targetQueueRequest{p: p, ctx: r.Context(), owner: targetQueueOwner(key, body), claims: map[*targetQueue]*targetWaiter{}}
+		stop := context.AfterFunc(r.Context(), target.close)
+		defer func() { stop(); target.close() }()
+		summary.targetRequest = target
+		r = r.WithContext(context.WithValue(r.Context(), targetQueueRequestKey{}, target))
 	}
-	budget := time.Duration(policy.CoolingRetrySeconds) * time.Second
-	deadline := time.Now().Add(budget)
-	if unlimited {
-		deadline = time.Time{}
+	r = r.WithContext(context.WithValue(r.Context(), requestAttemptsKey{}, summary))
+	// A request carrying images asks the vision fallbacks of a text-only model
+	// first; the model itself then answers with the images replaced by notes.
+	var vision *visionRoute
+	if !exact {
+		attempts, vision = planVision(body, attempts, p.Cfg.Get().Models, key)
+	}
+	if vision != nil {
+		summary.images, summary.bytes = vision.images, vision.bytes
+		summary.logVisionPlan(model, vision.fallbacks(attempts))
+	} else if !exact && mayHaveImages(body) {
+		if paths := imagePaths(body); len(paths) > 0 {
+			summary.logUnrecognisedImages(model, paths)
+		}
 	}
 	totalAttempts := 0
+	defer func() { summary.logOutcome(model, totalAttempts, r) }()
+	p.rememberProvidedReasoning(key, body)
+	originalRequest := r
+	w, r, finishStart := p.withRequestStartTimeout(w, r, errFn)
+	defer func() { finishStart(); r = originalRequest }()
+	if summary.targetRequest != nil {
+		w = &targetQueueWriter{ResponseWriter: w, target: summary.targetRequest}
+	}
 	rateLimited := map[string]bool{}
-	everTried := false
-	round := func(request *http.Request, cycle int) (answered, tried bool) {
-		for _, attempt := range attempts {
-			done, asked := p.serveModel(w, request, typ, errFn, key, body, attempt, cycle, &totalAttempts, rateLimited, &rateChecked, summary)
-			tried = tried || asked
-			if done {
-				return true, tried
-			}
+	phases := []tierSearchPhase{{}}
+	if tierExpanded {
+		known := p.tierCachedRoutes(typ, attempts, key, body)
+		phases = []tierSearchPhase{{routes: known}}
+		if len(known) > 0 {
+			phases = append([]tierSearchPhase{{cached: true, routes: known}}, phases...)
 		}
-		return false, tried
 	}
-	for cycle := 1; unlimited || cycle <= cycles; cycle++ {
-		if r.Context().Err() != nil {
-			p.trace(r, "route.cancelled", map[string]any{"cycle": cycle, "attempts": totalAttempts})
-			return
-		}
-		cycleLimit := any(cycles)
-		if unlimited {
-			cycleLimit = "infinite"
-		}
-		p.trace(r, "route.cycle_start", map[string]any{"cycle": cycle, "cycles": cycleLimit})
-		answered, tried := round(r, cycle)
-		if answered {
-			return
-		}
-		everTried = everTried || tried
-		// A non-rate-limit cooldown can be probed once if no upstream was
-		// actually asked in this cycle. Provider rate limits are still honored.
-		if !everTried && (unlimited || budget > 0) {
-			var probeTried bool
-			if answered, probeTried = round(withLastResort(r), cycle); answered {
-				return
+	var variantBudget automaticVariantSearchBudget
+	if vplan != nil {
+		reqDeadline, hasReqDeadline := r.Context().Value(requestStartDeadlineKey{}).(time.Time)
+		variantBudget = automaticVariantSearchBudget{plan: vplan, reqDeadline: reqDeadline, hasReqDeadline: hasReqDeadline}
+	}
+	for cycle := 1; ; cycle++ {
+		for _, phase := range phases {
+			request := r
+			if tierExpanded {
+				request = r.WithContext(context.WithValue(r.Context(), tierSearchKey{}, phase))
 			}
-			tried = tried || probeTried
-			everTried = everTried || probeTried
-			// If the request arrived during a short cooldown, waiting can
-			// recover this same cycle without spending an extra real attempt.
-			if !tried {
-				if wait, ok := p.coolingWait(typ, attempts, deadline, false); ok {
-					p.trace(r, "route.cooling_wait", map[string]any{"model": model, "wait_ms": wait.Milliseconds(), "rate_limit_only": false})
-					select {
-					case <-time.After(wait):
-					case <-r.Context().Done():
-						return
-					}
-					var resumedTried bool
-					if answered, resumedTried = round(r, cycle); answered {
-						return
-					}
-					everTried = everTried || resumedTried
-				}
-			}
-		}
-		p.trace(r, "route.cycle_complete", map[string]any{"cycle": cycle, "cycles": cycleLimit, "attempts": totalAttempts})
-		if r.Context().Err() != nil {
-			return
-		}
-		if unlimited || (cycle < cycles && budget > 0) {
-			if wait, ok := p.coolingWait(typ, attempts, deadline, !unlimited && everTried); ok {
-				p.trace(r, "route.cooling_wait", map[string]any{"model": model, "wait_ms": wait.Milliseconds(), "rate_limit_only": !unlimited && everTried})
-				select {
-				case <-time.After(wait):
-				case <-r.Context().Done():
+			for _, attempt := range attempts {
+				if r.Context().Err() != nil {
 					return
 				}
-			} else if unlimited && !everTried {
-				// No route has been tried and none is cooling down. There is
-				// nothing to retry for this model under the current configuration.
-				break
-			} else if unlimited {
-				// No cooling route can be scheduled (for example, all keys were
-				// deleted). Recheck live configuration while the client still waits.
-				select {
-				case <-time.After(time.Second):
-				case <-r.Context().Done():
+				modelRequest := request
+				if (tierExpanded || automaticFallbackExpanded) && !vplan.ownsAttempt(attempt) {
+					// Each endpoint retains its learned prefill allowance.
+					modelRequest = request.WithContext(context.WithValue(request.Context(), tierRoutingKey{}, struct{}{}))
+				}
+				done, continueSearch := p.serveVariantAttempt(w, modelRequest, typ, errFn, key, body, attempt, cycle, &totalAttempts, rateLimited, &rateChecked, summary, vision, &variantBudget)
+				if continueSearch {
+					continue
+				}
+				if done {
+					variantBudget.flushSkipped(p, r, cycle)
 					return
 				}
 			}
+			variantBudget.flushSkipped(p, r, cycle)
 		}
+		if !summary.nextCycle(r.Context(), cycle) {
+			break
+		}
+		p.trace(r, "route.retry_cycle", map[string]any{"cycle": cycle + 1})
 	}
-	p.trace(r, "route.retry_exhausted", map[string]any{"cycles": cycles, "attempts": totalAttempts})
+	if r.Context().Err() != nil {
+		return
+	}
+	if summary.deferred != nil {
+		summary.answerRefusal(w)
+		return
+	}
 	if reasons := summary.String(); reasons != "" {
-		log.Printf("[aisense] %s unavailable%s", model, reasons)
+		log.Printf("[aisense] %s unavailable%s", sanitizeLogField(model), reasons)
 		p.trace(r, "route.unavailable", map[string]any{"model": model, "reasons": strings.TrimSpace(reasons)})
 	}
-	errFn(w, 503, "unavailable", modelUnavailableMsg(model))
-}
-
-// coolingWait reports how long to wait for the first upstream of these models
-// to come back before the retry deadline. With onlyRateLimits it waits only for rate limits.
-func (p *Proxy) coolingWait(typ string, models []string, deadline time.Time, onlyRateLimits bool) (time.Duration, bool) {
-	now := time.Now()
-	if !deadline.IsZero() && !now.Before(deadline) {
-		return 0, false
+	message := modelUnavailableMsg(model)
+	if exact {
+		message = "Requested model " + model + " is unavailable; exact routing forbids fallback to other models"
 	}
-	var soonest time.Time
-	found := false
-	for _, model := range models {
-		for _, up := range p.eligibleCandidates(typ, model, true, nil) {
-			until, ok := p.coolingUntil(up, model, onlyRateLimits)
-			// Ready now but still unusable means something other than a cooldown
-			// stands in the way — a blocked model, a filter — and no wait helps.
-			if !ok || !until.After(now) {
-				continue
-			}
-			if !found || until.Before(soonest) {
-				soonest, found = until, true
-			}
-		}
-	}
-	if !found {
-		return 0, false
-	}
-	wait := soonest.Sub(now) + 100*time.Millisecond
-	if wait < 100*time.Millisecond {
-		wait = 100 * time.Millisecond
-	}
-	if !deadline.IsZero() && now.Add(wait).After(deadline) {
-		return 0, false
-	}
-	// Requests queued on the same rate limit should not all return at once and
-	// trip it again: spread them over a quarter of a second.
-	wait += mathrand.N(250 * time.Millisecond)
-	if !deadline.IsZero() && now.Add(wait).After(deadline) {
-		wait = deadline.Sub(now)
-	}
-	return wait, true
+	errFn(w, 503, "unavailable", message)
 }
 
 // serveModel routes one model name. It reports whether the client was answered
@@ -2165,26 +2855,78 @@ func (p *Proxy) coolingWait(typ string, models []string, deadline time.Time, onl
 // written yet, so a combo can move on to its next model — and whether any
 // upstream was actually asked, which tells the caller apart from the case where
 // every upstream was merely cooling down.
-func (p *Proxy) serveModel(w http.ResponseWriter, r *http.Request, typ string, errFn func(http.ResponseWriter, int, string, string), key *config.APIKey, body []byte, model string, cycle int, totalAttempts *int, rateLimited map[string]bool, rateChecked *bool, summary *attemptSummary) (answered, tried bool) {
+func (p *Proxy) serveModel(w http.ResponseWriter, r *http.Request, typ string, errFn func(http.ResponseWriter, int, string, string), key *config.APIKey, body []byte, model string, cycle int, totalAttempts *int, rateLimited map[string]bool, rateChecked *bool, summary *attemptSummary, vision *visionRoute) (answered, tried bool) {
+	r = r.WithContext(context.WithValue(r.Context(), searchCycleKey{}, cycle))
+	if r.Context().Err() != nil {
+		return true, false
+	}
 	if !allowedModel(key, model) {
 		return false, tried // a combo never sends a model this API key may not use
 	}
+	tierRequested := isTierRequest(r)
+	if tierRequested && !automaticPreferredModel(r, model) {
+		if eligible, _ := p.Cfg.Get().Models.AgentTierDecision(model); !eligible {
+			return false, false
+		}
+	}
+	// A vision fallback is only tried while its budget lasts, and it never
+	// answers the client with an error of its own: the client asked for another
+	// model, which still gets its turn.
+	fallback := vision.isFallback(model)
+	if fallback && vision.expired() {
+		return false, false
+	}
 	requestedModel := model
-	fuzzyTarget, fuzzy := p.fuzzyRoutingModel(typ, model)
+	textMatchPercentage := p.Cfg.Get().Models.EffectiveTextMatchPercentage()
+	fuzzyTarget, fuzzy := "", false
+	if exactRequestedModel(r) == "" && !automaticVariantPlanFromContext(r.Context()).ownsAttempt(model) {
+		fuzzyTarget, fuzzy = p.fuzzyRoutingModel(typ, model)
+	}
 	if fuzzy {
 		if !allowedModel(key, fuzzyTarget) {
+			if fallback {
+				return false, false
+			}
 			errFn(w, 403, "permission_error", "model "+fuzzyTarget+" is not allowed for this api key")
 			return true, tried
 		}
 		model = userModelName(fuzzyTarget)
 	}
+	// A model declared text-only gets the images as notes.
+	sendBody, stripped := body, false
+	if vision != nil && !fallback {
+		if _, textOnly := p.Cfg.Get().Models.VisionFallbacksFor(requestedModel); textOnly {
+			sendBody, stripped = vision.stripped, true
+			if !vision.noted {
+				vision.noted = true
+				reason := "it cannot read images"
+				if len(vision.fallback) > 0 {
+					reason = "no vision model answered"
+				}
+				summary.logImagesDropped(requestedModel, reason)
+			}
+		}
+	}
 	filterFuzzy := func(candidates []*config.Upstream) []*config.Upstream {
+		candidates = filterTierSearch(r.Context(), model, candidates)
+		if fallback {
+			// A vision fallback is asked only where the vision model is listed
+			// by name: "*" upstreams accept any name and mostly fail, and every
+			// such try uploads the images again.
+			out := candidates[:0]
+			for _, up := range candidates {
+				if !routehealth.WildcardOnly(up, model) {
+					out = append(out, up)
+				}
+			}
+			candidates = out
+		}
 		if !fuzzy {
 			return candidates
 		}
 		out := candidates[:0]
 		for _, up := range candidates {
-			if len(fuzzyModelRoutes(up, key, requestedModel, fuzzyTarget)) > 0 {
+			if len(fuzzyModelRoutesAtPercent(up, key, requestedModel, fuzzyTarget, textMatchPercentage)) > 0 {
 				out = append(out, up)
 			}
 		}
@@ -2195,73 +2937,175 @@ func (p *Proxy) serveModel(w http.ResponseWriter, r *http.Request, typ string, e
 	// reorders candidate routes; the request body itself is still forwarded
 	// with whatever model route wins, and authorization above still applies
 	// to the model name the client actually asked for.
-	boost := p.Cfg.Get().Models.VariantOptions().Suffixes(effortFromBody(body))
-	permittedBoost := boost[:0]
-	for _, suffix := range boost {
-		if allowedModel(key, model+"-"+suffix) {
-			permittedBoost = append(permittedBoost, suffix)
-		}
-	}
-	boost = permittedBoost
-	if fuzzy {
+	boost := p.routingBoost(model, key, body)
+	if fuzzy || automaticVariantPlanFromContext(r.Context()).ownsAttempt(model) {
 		boost = nil
 	}
-	cands := filterFuzzy(p.eligibleCandidates(typ, model, true, boost))
+	cands := filterFuzzy(p.modelSearchCandidates(r, typ, model, boost, false))
 	if len(cands) == 0 {
 		return false, tried
 	}
 
 	if !*rateChecked {
-		if ok, lim := p.rateCheck(key); !ok {
+		if ok, lim := p.rateCheck(key, summary.tpdEstimate); !ok {
 			errFn(w, 429, "rate_limit_error", "rate limit exceeded ("+lim+")")
 			return true, tried
 		}
 		*rateChecked = true
 	}
-	candidateIDs := make([]string, 0, len(cands))
-	for _, candidate := range cands {
-		candidateIDs = append(candidateIDs, candidate.ID)
+	if _, parallel := r.Context().Value(parallelVisitKey{}).(providerVisit); !parallel {
+		candidateIDs := make([]string, 0, len(cands))
+		for _, candidate := range cands {
+			candidateIDs = append(candidateIDs, candidate.ID)
+		}
+		p.trace(r, "route.candidates", map[string]any{"model": model, "upstreams": candidateIDs, "count": len(candidateIDs)})
 	}
-	p.trace(r, "route.candidates", map[string]any{"model": model, "upstreams": candidateIDs, "count": len(candidateIDs)})
 
 	prefix := p.prefixFor(typ)
 	cfg := p.Cfg.Get()
 	var capture bytes.Buffer
+	// skipFallback drops an upstream of a vision fallback for this request
+	// instead of handing its error to the client.
+	skipFallback := func(up *config.Upstream, status int, why string) {
+		vision.markDead(up.ID, requestedModel)
+		p.restVisionRoute(up.ID, requestedModel)
+
+		summary.logVisionSkip(requestedModel, up.ID, status, why)
+		p.Store.Add(key.ID, requestedModel, 0, 0, false)
+		capture.Reset()
+	}
 	{
-		cands = filterFuzzy(p.candidates(typ, model, true, boost))
+		cands = filterFuzzy(p.modelSearchCandidates(r, typ, model, boost, true))
 		// A provider that just answered 429 is the last resort in this round.
 		// Persisted rate-limit state gives the same order to the next request.
 		limited := map[string]bool{}
 		for _, up := range cands {
-			limited[up.ID] = rateLimited[up.ID] || p.upstreamRateLimited(up)
+			limited[up.ID] = rateLimited[requestRateKey(up, model)] || p.allCredentialsCooling(up)
 		}
 		sort.SliceStable(cands, func(i, j int) bool { return !limited[cands[i].ID] && limited[cands[j].ID] })
-		for index, up := range cands {
+		visits := p.providerVisitsWithContext(r.Context(), typ, model, cands, boost, summary)
+		if visit, ok := r.Context().Value(parallelVisitKey{}).(providerVisit); ok {
+			visits = []providerVisit{visit}
+		} else {
+			visits = stagedVisits(visits, cycle, summary)
+			limit := p.parallelSearchLimit(r, typ, model, body, vision, fuzzy)
+			endpoints := map[string]bool{}
+			for _, visit := range visits {
+				endpoints[visit.up.RoutingIdentity()] = true
+			}
+			p.trace(r, "route.search_policy", map[string]any{"model": model, "parallel_limit": min(limit, len(endpoints)), "eligible_endpoints": len(endpoints), "request_bytes": len(body)})
+			if limit > 1 && len(endpoints) > 1 {
+				return p.serveParallelModel(w, r, typ, errFn, key, body, model, cycle, totalAttempts, rateLimited, summary, visits, limit, boost)
+			}
+		}
+		allowances := map[requestEndpoint]*providerAllowance{}
+		if assigned, parallel := r.Context().Value(parallelVisitKey{}).(providerVisit); parallel {
+			// Preserve the coordinator's allowance for this selected key when
+			// its worker revalidates the endpoint and compatible model aliases.
+			if budget, ok := r.Context().Value(upstreamStartKey{}).(*startAllowance); ok {
+				endpoint := visitAllowanceKey(assigned)
+				allowances[endpoint] = &providerAllowance{budget: budget}
+			}
+		}
+		for index := 0; index < len(visits); index++ {
+			p.rerankRemainingKeys(visits[index:])
+			visit := visits[index]
+			if chanceClass(visit) == 2 && summary.lastResort != nil && !summary.lastResort.deadline(lastResortSearchTime).After(time.Now()) {
+				continue
+			}
+			up := p.currentUpstream(visit.up)
+			if up == nil {
+				continue
+			}
+			if !p.upstreamEligibleForRequest(r.Context(), up, model, true, boost) {
+				continue
+			}
+			endpoint := visitAllowanceKey(visit)
+			allowance := allowances[endpoint]
+			if r.Context().Err() != nil {
+				return true, tried
+			}
+			if tierExpired(r) {
+				break
+			}
+			if summary.endpointInvalid(up) {
+				continue
+			}
+			if summary.endpointUnresponsive(up) && (!visit.pinned || summary.endpointFailedForAnotherModel(up, model)) {
+				// An alternative key for the same model can still use this
+				// provider's original remaining allowance; another model cannot.
+				if visit.pass == nil || allowance == nil {
+					continue
+				}
+				if allowance.expired() {
+					continue
+				}
+			}
+			if fallback && (vision.expired() || vision.isDead(up.ID, requestedModel) || p.visionRouteResting(up.ID, requestedModel)) {
+				continue
+			}
+			if summary.refusedBy(up.ID, requestedModel) {
+				continue
+			}
+			routes := p.requestCombinedModelRoutes(r.Context(), up, model, boost)
+			if isTierRequest(r) {
+				routes = advertisedTierRoutes(up, routes)
+			}
+			if fuzzy {
+				routes = fuzzyModelRoutesAtPercent(up, key, requestedModel, fuzzyTarget, textMatchPercentage)
+			}
+			permitted := routes[:0]
+			for _, route := range routes {
+				if exactRequestedModel(r) != "" && !exactModelRoute(requestedModel, route) {
+					continue
+				}
+				if tierRequested {
+					eligible, _ := cfg.Models.AgentTierDecision(route)
+					if (!eligible && !automaticPreferredModel(r, route)) || p.tierToolRouteRejected(up, route) {
+						continue
+					}
+				}
+				if !upstreamModelBlocked(up, route) && allowedModel(key, route) && up.ModelKeyAvailable(route) {
+					permitted = append(permitted, route)
+				}
+			}
+			routes = permitted
+			visitRequest := withCredentialVisit(r, visit, model)
+			routes = p.visitRoutes(visitRequest, up, routes, summary)
+			if len(routes) == 0 {
+				continue
+			}
+			var allowed bool
+			visitRequest, allowed = p.withLastResortBudget(visitRequest, summary, visit)
+			if !allowed {
+				continue
+			}
 			(*totalAttempts)++
 			if trace := traceFrom(r); trace != nil {
 				trace.attempts = *totalAttempts
 				trace.selected = up.ID
 			}
 			release := p.Health.Begin(up)
-			p.trace(r, "attempt.start", map[string]any{"cycle": cycle, "attempt": *totalAttempts, "total": len(cands), "upstream_id": up.ID})
-			p.trace(r, "scheduler.select", map[string]any{
-				"cycle": cycle, "attempt": *totalAttempts, "position": index + 1,
-				"total": len(cands), "upstream_id": up.ID, "in_flight": p.Health.InFlight(up),
-			})
-			routes := p.combinedModelRoutes(up, model, boost)
-			if fuzzy {
-				routes = fuzzyModelRoutes(up, key, requestedModel, fuzzyTarget)
+			startFields := map[string]any{
+				"cycle":            cycle,
+				"attempt":          *totalAttempts,
+				"position":         index + 1,
+				"total":            len(visits),
+				"upstream_id":      up.ID,
+				"in_flight":        p.Health.InFlight(up),
+				"credential_stage": visit.stage.String(),
 			}
-			permitted := routes[:0]
-			for _, route := range routes {
-				if !upstreamModelBlocked(up, route) && allowedModel(key, route) && up.ModelKeyAvailable(route) {
-					permitted = append(permitted, route)
-				}
-			}
-			routes = permitted
-			if len(routes) == 0 {
-				release()
-				continue
+			addHitchanceTrace(startFields, visit)
+			p.trace(r, "attempt.start", startFields)
+			candidateRequest := withStartRoute(visitRequest, up, routes[0])
+			if allowance != nil {
+				allowance.resume()
+				candidateRequest = candidateRequest.WithContext(context.WithValue(candidateRequest.Context(), upstreamStartKey{}, allowance.budget))
+			} else {
+				candidateRequest = p.withUpstreamStartBudget(candidateRequest, len(sendBody))
+				budget, _ := candidateRequest.Context().Value(upstreamStartKey{}).(*startAllowance)
+				allowance = &providerAllowance{budget: budget}
+				allowances[endpoint] = allowance
 			}
 			var fr *forwardResult
 			var err error
@@ -2270,47 +3114,106 @@ func (p *Proxy) serveModel(w http.ResponseWriter, r *http.Request, typ string, e
 			usedThinking := false
 			// Thinking-mode providers that require reasoning_content passed
 			// back get the cached reasoning injected before forwarding.
-			attemptBody := p.prepareReasoningBody(model, key, body)
+			prepareBody := func(b []byte) []byte {
+				b = p.prepareEffortBody(model, p.prepareReasoningBody(model, key, b))
+				if !isTierRequest(r) && exactRequestedModel(r) == "" {
+					b = p.prepareToolsBody(model, b)
+				}
+				return b
+			}
+			attemptBody := prepareBody(sendBody)
 			for aliasIndex, upstreamModel := range routes {
+				if tierExpired(r) || upstreamStartExpired(candidateRequest) {
+					break
+				}
 				usedRoute = upstreamModel
 				usedThinking = modelalias.IsThinking(upstreamModel)
 				upstreamBody := rewriteModelInBody(attemptBody, upstreamModel)
-				upstreamRequest := r
-				if fuzzy && r.URL.Query().Get("model") != "" {
-					upstreamRequest = r.Clone(r.Context())
+				upstreamBody = p.prepareDeepSeekBody(candidateRequest, upstreamModel, key, upstreamBody)
+				if isTierRequest(r) {
+					upstreamBody = p.prepareTierEffort(up, upstreamModel, upstreamBody)
+				}
+				upstreamRequest := candidateRequest
+				if (fuzzy || exactRequestedModel(r) != "" || automaticVariantPlanFromContext(r.Context()).ownsAttempt(model)) && r.URL.Query().Get("model") != "" {
+					upstreamRequest = candidateRequest.Clone(candidateRequest.Context())
 					query := upstreamRequest.URL.Query()
 					query.Set("model", upstreamModel)
 					upstreamRequest.URL.RawQuery = query.Encode()
 				}
-				p.trace(r, "model_alias.attempt", map[string]any{
-					"cycle": cycle, "upstream_id": up.ID, "requested_model": model,
-					"upstream_model": upstreamModel, "alias_index": aliasIndex + 1, "alias_total": len(routes),
-				})
+				if fallback {
+					upstreamRequest = upstreamRequest.WithContext(context.WithValue(upstreamRequest.Context(), responseStartDeadlineKey{}, vision.deadline))
+				}
+				if len(routes) > 1 || !strings.EqualFold(upstreamModel, model) {
+					p.trace(r, "model_alias.attempt", map[string]any{
+						"cycle": cycle, "upstream_id": up.ID, "requested_model": model,
+						"upstream_model": upstreamModel, "alias_index": aliasIndex + 1, "alias_total": len(routes),
+					})
+				}
 				fr, err = p.forwardOnce(up, typ, prefix, upstreamRequest, upstreamBody, &capture, w)
-				fixedFr, fixedErr, retried := p.retryWithReasoningBackfill(func(b []byte) (*forwardResult, error) {
-					return p.forwardOnce(up, typ, prefix, upstreamRequest, rewriteModelInBody(b, upstreamModel), &capture, w)
-				}, model, key, attemptBody, fr, err)
+				// An upstream that cannot read the images of a model nobody declared
+				// text-only is asked once more with notes instead of images; the
+				// upstreams after it get the notes straight away.
+				if err == nil && fr != nil && fr.visionRejected && vision != nil && !fallback && !stripped && !cfg.Models.VisionCapable(requestedModel) {
+					summary.logImagesDropped(requestedModel, up.ID+" cannot read images")
+					sendBody, stripped = vision.stripped, true
+					attemptBody = prepareBody(sendBody)
+					upstreamBody = rewriteModelInBody(attemptBody, upstreamModel)
+					upstreamBody = p.prepareDeepSeekBody(candidateRequest, upstreamModel, key, upstreamBody)
+					if isTierRequest(r) {
+						upstreamBody = p.prepareTierEffort(up, upstreamModel, upstreamBody)
+					}
+					capture.Reset()
+					fr, err = p.forwardOnce(up, typ, prefix, upstreamRequest, upstreamBody, &capture, w)
+				}
+				forwardFn := func(b []byte) (*forwardResult, error) {
+					capture.Reset()
+					b = rewriteModelInBody(b, upstreamModel)
+					b = p.prepareDeepSeekBody(candidateRequest, upstreamModel, key, b)
+					if isTierRequest(r) {
+						b = p.prepareTierEffort(up, upstreamModel, b)
+					}
+					return p.forwardOnce(up, typ, prefix, upstreamRequest, b, &capture, w)
+				}
+				fixedFr, fixedErr, retried := p.retryWithReasoningBackfill(forwardFn, model, key, attemptBody, fr, err)
 				if retried {
 					fr, err = fixedFr, fixedErr
-					if err == nil && fr != nil && (fr.committed || (fr.status >= 200 && fr.status < 300)) {
-						rc := extractReasoningContent(capture.Bytes())
-						if rc == "" && !fr.committed {
-							rc = extractReasoningContent(fr.body)
-						}
-						p.rememberReasoning(model, key, rc)
+				}
+				effortFr, effortErr, effortRetried := p.retryWithDefaultEffort(forwardFn, model, attemptBody, fr, err)
+				if effortRetried {
+					fr, err = effortFr, effortErr
+				}
+				if isTierRequest(r) {
+					fr, err = p.retryWithoutTierEffort(forwardFn, up, upstreamModel, upstreamBody, fr, err)
+					if p.rememberTierToolRejection(up, upstreamModel, upstreamBody, fr, err) {
+						p.trace(r, "tier.agent_rejected", map[string]any{"upstream_id": up.ID, "model": upstreamModel, "reason": "tools_unsupported"})
+					}
+				} else if exactRequestedModel(r) == "" {
+					toolsFr, toolsErr, toolsRetried := p.retryWithoutTools(forwardFn, model, attemptBody, fr, err)
+					if toolsRetried {
+						fr, err = toolsFr, toolsErr
 					}
 				}
 				switch {
 				case err != nil:
 					tried = true
-					summary.add(up.ID, "network error")
+					if r.Context().Err() == nil {
+						reason := "network error"
+						if errors.Is(err, errResponseStartTimeout) {
+							reason = "response start timeout"
+						}
+						summary.add(up.ID, reason)
+					}
 				case fr == nil:
-				case fr.hitchance.Category == "cooling":
+				case fr.cooling:
 					summary.add(up.ID, "cooling")
 				default:
 					tried = true
 					if fr.status < 200 || fr.status >= 300 {
-						summary.add(up.ID, fr.hitchance.Category)
+						reason := upstreamFailureReason(fr)
+						if fr.visionRejected {
+							reason = "vision"
+						}
+						summary.add(up.ID, reason)
 					}
 				}
 				if err != nil {
@@ -2324,8 +3227,10 @@ func (p *Proxy) serveModel(w http.ResponseWriter, r *http.Request, typ string, e
 					p.rememberModelRoute(up, model, !usedThinking, boost, upstreamModel)
 					break
 				}
-				aliasFailure = fr.hitchance.Scope == "model" && fr.hitchance.Action != "" && fr.hitchance.Action != "ignore"
-				if aliasIndex+1 < len(routes) && aliasFailure {
+				aliasFailure = nameRefused(fr) || modelDown(fr) || modelAccessDenied(fr)
+				// "unknown model: claude-opus-4.6-thinking" is about the spelling: the
+				// next one may be served here (conduit lists claude-opus-4.6).
+				if aliasIndex+1 < len(routes) && !modelAccessDenied(fr) && (aliasFailure && !modelDown(fr) || nameRefused(fr) || fallback && fr.visionRejected) {
 					p.trace(r, "model_alias.retry", map[string]any{
 						"cycle": cycle, "upstream_id": up.ID, "failed_model": upstreamModel,
 						"status": fr.status, "next_model": routes[aliasIndex+1],
@@ -2336,13 +3241,27 @@ func (p *Proxy) serveModel(w http.ResponseWriter, r *http.Request, typ string, e
 				break
 			}
 			release()
+			allowance.pause()
+			if errors.Is(context.Cause(r.Context()), errSearchSuperseded) {
+				return true, tried
+			}
+			if fr == nil && err == nil {
+				continue // the family's response-start allowance expired between routes
+			}
 			if err != nil {
-				delete(rateLimited, up.ID)
-			} else if fr != nil && !fr.localFailure && fr.hitchance.Category != "cooling" {
-				rateLimited[up.ID] = fr.status == http.StatusTooManyRequests
+				delete(rateLimited, requestRateKey(up, model))
+			} else if fr != nil && !fr.localFailure && !fr.cooling {
+				rateLimited[requestRateKey(up, model)] = fr.status == http.StatusTooManyRequests
 			}
 			if fr != nil && fr.committed && fr.streamFailed {
 				p.Store.Add(key.ID, model, 0, 0, false)
+				summary.answeredBy = up.ID
+				// A client that hung up mid-answer broke nothing; an upstream that
+				// cut its own stream goes last for this model for a while.
+				if r.Context().Err() == nil {
+					summary.streamBroke = true
+					summary.logStreamBroke(model, up.ID, p.Health.Penalize(up, model, "the stream broke after the answer had started"))
+				}
 				return true, tried // Never fail over once any client bytes have been committed.
 			}
 			if err != nil {
@@ -2350,28 +3269,34 @@ func (p *Proxy) serveModel(w http.ResponseWriter, r *http.Request, typ string, e
 					p.trace(r, "route.cancelled", map[string]any{"cycle": cycle, "attempt": *totalAttempts})
 					return true, tried
 				}
-				d := hitchance.Classify(p.Cfg.Get().Hitchance, hitchance.Input{Status: 503, UpstreamID: up.ID, Model: model})
-				if d.Action != "" && d.Action != "ignore" {
-					d.Scope = "endpoint"
-					p.Health.MarkFailure(up, model, routehealth.Global, d.Cooldown, "hitchance: "+d.Category)
-					if d.Action == "delete" {
-						d.Action = "demote"
+				slowModelStart := errors.Is(err, errResponseStartTimeout)
+				shortenedProbe := r.Context().Value(speculativeVariantProbeKey{}) != nil || r.Context().Value(lastResortDeadlineKey{}) != nil
+				if slowModelStart {
+					summary.markEndpointUnresponsive(up)
+					if shortenedProbe {
+						p.trace(r, "route.probe_slow_start", map[string]any{"upstream_id": up.ID, "model": model})
+					} else {
+						rest := p.Health.Penalize(up, model, "response start timeout")
+						p.trace(r, "route.slow_start_rest", map[string]any{"upstream_id": up.ID, "model": model, "cooldown_ms": rest.Milliseconds()})
 					}
-					if persistErr := p.Cfg.ObserveHitchance(up, "", model, d); persistErr != nil {
-						p.trace(r, "hitchance.persist_error", map[string]any{"upstream_id": up.ID})
-					}
+				} else if vision != nil && !stripped || errors.Is(err, errEmptyStream) || errors.Is(err, errEmptyCompletion) || errors.Is(err, errUnexpectedResponseModel) || errors.Is(err, errUnconvertibleStream) || errors.Is(err, errStreamOpeningTooLarge) {
+					p.Health.MarkFailure(up, model, routehealth.Model, 30*time.Second, "invalid or incomplete model output")
+				} else {
+					summary.markEndpointUnresponsive(up)
+					p.Health.MarkFailure(up, model, routehealth.Global, 30*time.Second, "upstream connection failed")
 				}
 				p.trace(r, "attempt.error", map[string]any{"cycle": cycle, "attempt": *totalAttempts, "upstream_id": up.ID, "error": err.Error()})
 				log.Printf("[aisense] upstream %s error: %v", up.ID, err)
-				p.Store.Add(key.ID, model, 0, 0, false)
-				if d.Action == "" || d.Action == "ignore" {
-					errFn(w, 502, "upstream_error", "upstream request failed: "+err.Error())
-					return true, tried
+				if fallback {
+					skipFallback(up, 0, err.Error())
+					continue
 				}
+				p.Store.Add(key.ID, model, 0, 0, false)
 				capture.Reset()
 				continue
 			}
 			if fr.committed || (fr.status >= 200 && fr.status < 300) {
+				summary.answeredBy, summary.answeredModel = up.ID, requestedModel
 				p.Health.MarkSuccess(up, model)
 				p.trace(r, "health.transition", map[string]any{"upstream_id": up.ID, "model": model, "status": "available"})
 				p.trace(r, "attempt.complete", map[string]any{
@@ -2382,6 +3307,9 @@ func (p *Proxy) serveModel(w http.ResponseWriter, r *http.Request, typ string, e
 					copyHeader(w.Header(), fr.header)
 					w.WriteHeader(fr.status)
 					w.Write(fr.body)
+				}
+				if r.Context().Err() != nil {
+					return true, tried
 				}
 				if cfg.Usage.Enabled {
 					u := extractUsage(typ, capture.Bytes())
@@ -2394,18 +3322,29 @@ func (p *Proxy) serveModel(w http.ResponseWriter, r *http.Request, typ string, e
 				}
 				// Thinking-mode answers carry reasoning_content that some
 				// providers require back on the next turn (reasoning.go).
-				rc := extractReasoningContent(capture.Bytes())
-				if rc == "" && !fr.committed {
-					rc = extractReasoningContent(fr.body)
+				response := capture.Bytes()
+				if !fr.committed {
+					response = fr.body
 				}
-				p.rememberReasoning(model, key, rc)
+				p.rememberReasoningResponse(key, body, response)
 				// Pin this working upstream for the model and track in used models for admin UI.
 				p.recordUsedModel(model)
-				p.setCachedUpstream(typ, model, up, fr.usedKey)
+				p.setCachedUpstream(typ, model, up, fr.usedKey, usedRoute)
 				p.touchKey(key)
 				return true, tried
 			}
-			if fr.localFailure && fr.hitchance.Action == "" {
+			if terminalModelArtsModelError(fr) {
+				// ModelArts.81009 is an explicit provider-side model/deployment
+				// error. Do not hide it by returning a fallback model's answer.
+				summary.logTerminal(model, up.ID, fr)
+				copyHeader(w.Header(), fr.header)
+				w.WriteHeader(fr.status)
+				_, _ = w.Write(fr.body)
+				p.Store.Add(key.ID, model, 0, 0, false)
+				p.touchKey(key)
+				return true, tried
+			}
+			if fr.localFailure && !fr.cooling {
 				// A protocol-resolution failure is specific to this upstream
 				// (e.g. an Anthropic-only base receiving a chat request it
 				// cannot confirm, or a key rejected during capability probing),
@@ -2415,20 +3354,47 @@ func (p *Proxy) serveModel(w http.ResponseWriter, r *http.Request, typ string, e
 					p.trace(r, "attempt.protocol_unsupported", map[string]any{
 						"cycle": cycle, "attempt": *totalAttempts, "upstream_id": up.ID, "model": model,
 					})
+					rest := p.Health.Penalize(up, model, "no compatible endpoint for this request")
+					log.Printf("[aisense] %s %s via %s: no compatible endpoint for this request; trying the next upstream%s", summary.client, sanitizeLogField(model), up.ID, goesLast(rest))
 					p.Store.Add(key.ID, model, 0, 0, false)
 					capture.Reset()
 					continue
 				}
+				if fallback {
+					skipFallback(up, fr.status, errorSnippet(fr.body))
+					continue
+				}
+				if deferrable(fr) {
+					p.deferUpstreamRefusal(summary, requestedModel, model, up, fr)
+					p.Store.Add(key.ID, model, 0, 0, false)
+					capture.Reset()
+					continue
+				}
+				summary.logTerminal(model, up.ID, fr)
 				copyHeader(w.Header(), fr.header)
 				w.WriteHeader(fr.status)
 				w.Write(fr.body)
 				return true, tried
 			}
-			if fr.hitchance.Action != "" && fr.hitchance.Action != "ignore" {
-				// Persisted key/exact-model decisions must not be widened to an
-				// endpoint failure merely because this request exhausted its options.
-				if !fr.localFailure && fr.hitchance.Scope == "endpoint" {
-					p.Health.MarkFailure(up, model, routehealth.Global, fr.hitchance.Cooldown, "hitchance: "+fr.hitchance.Category)
+			if fr.cooling || retryableUpstreamFailure(fr) || credentialFailure(fr) || aliasFailure || fr.invalidAnswer || fr.notice != "" {
+				if transientUpstreamFailure(fr) || modelDown(fr) {
+					summary.retryAfter(time.Now())
+				}
+				if fr.cooling || credentialFailure(fr) {
+					p.scheduleCredentialRetry(r, up, usedRoute, summary)
+				}
+				if !fr.cooling {
+					summary.logResting(model, up.ID, fr)
+					if credentialFailure(fr) {
+						// Credential cooldowns remain scoped to the credential.
+					} else if aliasFailure {
+						p.Health.MarkFailure(up, model, routehealth.Model, 30*time.Second, upstreamFailureReason(fr))
+					} else {
+						if fr.status >= 500 && !fr.invalidAnswer && !upstreamerror.NamesTheMistake(fr.evidence()) {
+							summary.markEndpointUnresponsive(up)
+						}
+						p.Health.MarkFailure(up, model, routehealth.Global, 30*time.Second, upstreamFailureReason(fr))
+					}
 				}
 				if aliasFailure {
 					p.forgetModelRoute(up, model)
@@ -2437,7 +3403,28 @@ func (p *Proxy) serveModel(w http.ResponseWriter, r *http.Request, typ string, e
 				capture.Reset()
 				continue
 			}
-			// A terminal response is never retried or cycled.
+			// A terminal response is never retried or cycled, except from a
+			// vision fallback, which the client never asked for.
+			if fallback {
+				why := errorSnippet(fr.body)
+				if fr.visionRejected {
+					why = "cannot read images"
+				}
+				skipFallback(up, fr.status, why)
+				continue
+			}
+			// A refusal may be this upstream's own limitation: the other upstreams
+			// are asked first, and the client hears it only if none answers — or,
+			// for a named field, once providers on other hosts agree.
+			tier := isTierRequest(r)
+			variantActive := automaticVariantPlanFromContext(r.Context()).ownsAttempt(model)
+			if tier || variantActive || deferrable(fr) || summary.unconfirmed(up, fr) {
+				p.deferUpstreamRefusal(summary, requestedModel, model, up, fr)
+				p.Store.Add(key.ID, model, 0, 0, false)
+				capture.Reset()
+				continue
+			}
+			summary.logTerminal(model, up.ID, fr)
 			copyHeader(w.Header(), fr.header)
 			w.WriteHeader(fr.status)
 			w.Write(fr.body)
@@ -2450,6 +3437,14 @@ func (p *Proxy) serveModel(w http.ResponseWriter, r *http.Request, typ string, e
 		}
 	}
 	return false, tried
+}
+
+func (p *Proxy) deferUpstreamRefusal(summary *attemptSummary, requestedModel, model string, up *config.Upstream, fr *forwardResult) {
+	var rest time.Duration
+	if fr.status != http.StatusRequestEntityTooLarge {
+		rest = p.Health.Penalize(up, model, "refused: "+errorSnippet(fr.evidence()))
+	}
+	summary.deferRefusal(requestedModel, up, fr, rest)
 }
 
 func (p *Proxy) touchKey(key *config.APIKey) {

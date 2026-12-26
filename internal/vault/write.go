@@ -12,13 +12,14 @@ var renameFile = os.Rename
 
 // WriteSealed encrypts plain and puts it at path, replacing whatever is there
 // in one step so a crash can never leave a half-written file.
-//
-// The replace is retried for a moment: on Windows an antivirus scanner or the
-// search indexer can hold a file open just long enough for a single rename to
-// fail with "Access is denied", and losing a config save to that would be
-// absurd.
 func WriteSealed(path string, plain []byte) error {
-	sealed, err := Seal(plain)
+	return WriteSealedInDir("", path, plain)
+}
+
+// WriteSealedInDir encrypts plain using dir's portable key file and atomically
+// writes it to path.
+func WriteSealedInDir(dir, path string, plain []byte) error {
+	sealed, err := SealInDir(dir, plain)
 	if err != nil {
 		return err
 	}
@@ -37,8 +38,32 @@ func writeAtomic(path string, data []byte) error {
 			return err
 		}
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), ".aisense-atomic-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	// Flush to disk before the rename: without this, a crash between a
+	// successful rename and the OS writing back dirty pages can leave the
+	// renamed file present but truncated, defeating the "never half-written"
+	// guarantee this function promises.
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := replaceFile(tmp, path); err != nil {

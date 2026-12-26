@@ -28,13 +28,13 @@ func TestVariantRoutingMatrixAndPolicy(t *testing.T) {
 			}))
 			defer upstream.Close()
 			reasoning := mask&1 != 0
-			o := modelalias.VariantOptions{Reasoning: reasoning, Other: mask&2 != 0, Fast: mask&4 != 0}
+			o := modelalias.VariantOptions{Reasoning: reasoning, Bad: mask&2 != 0, Fast: mask&4 != 0}
 			base := "deepseek-v4-flash"
 			want := base
 			if reasoning {
 				want += "-low"
 			}
-			if o.Other {
+			if o.Bad {
 				want += "-free"
 			}
 			if o.Fast {
@@ -42,10 +42,10 @@ func TestVariantRoutingMatrixAndPolicy(t *testing.T) {
 			}
 			names := []string{base, "0g-" + base, base + "-low", base + "-free", base + "-fast", want}
 			gateway, manager := newTestGateway(t, func(c *config.Config) {
-				c.Models = config.ModelsCfg{ReasoningVariants: &reasoning, PreferOtherVariants: o.Other, FastMode: o.Fast}
+				c.Models = config.ModelsCfg{ReasoningVariants: &reasoning, BadVariants: o.Bad, FastMode: o.Fast}
 				c.Upstreams = []*config.Upstream{{ID: "up", Enabled: true, Type: "openai", BaseURL: upstream.URL, Models: names, AuthMode: "none"}}
 			})
-			wantIDs := append(append([]string(nil), modelalias.PresentationNames(names, o)...), modelalias.TierBest, modelalias.TierShit)
+			wantIDs := append(append([]string(nil), modelalias.PresentationNames(names, o)...), modelalias.TierBest, modelalias.TierCheap, modelalias.TierFree)
 			sort.Strings(wantIDs)
 			if got := modelsListIDs(t, gateway); !slices.Equal(got, wantIDs) {
 				t.Fatal(got)

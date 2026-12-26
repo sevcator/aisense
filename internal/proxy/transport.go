@@ -18,9 +18,64 @@ import (
 	"aisense/internal/protocol"
 )
 
+type backgroundRequestKey struct{}
+type availabilityRequestKey struct{}
+type backgroundTimeoutKey struct{}
+
+type backgroundTimeout struct {
+	mu     sync.Mutex
+	limit  time.Duration
+	cancel context.CancelFunc
+	timer  *time.Timer
+	closed bool
+}
+
+// WithBackgroundRequest marks a context as background catalog/discovery traffic.
+func WithBackgroundRequest(ctx context.Context) context.Context {
+	return context.WithValue(ctx, backgroundRequestKey{}, true)
+}
+
+// WithAvailabilityRequest marks a context as an explicit availability scan.
+func WithAvailabilityRequest(ctx context.Context) context.Context {
+	return context.WithValue(WithBackgroundRequest(ctx), availabilityRequestKey{}, true)
+}
+
+// WithBackgroundRequestTimeout bounds a background request once network I/O begins.
+func WithBackgroundRequestTimeout(ctx context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
+	if limit <= 0 {
+		limit = 25 * time.Second
+	}
+	ctx, outerCancel := context.WithTimeout(WithBackgroundRequest(ctx), 2*time.Minute+limit)
+	ctx, cancel := context.WithCancel(ctx)
+	budget := &backgroundTimeout{limit: limit, cancel: cancel}
+	ctx = context.WithValue(ctx, backgroundTimeoutKey{}, budget)
+	return ctx, func() {
+		budget.mu.Lock()
+		budget.closed = true
+		if budget.timer != nil {
+			budget.timer.Stop()
+		}
+		budget.mu.Unlock()
+		cancel()
+		outerCancel()
+	}
+}
+
+func armBackgroundTimeout(ctx context.Context) {
+	budget, _ := ctx.Value(backgroundTimeoutKey{}).(*backgroundTimeout)
+	if budget == nil {
+		return
+	}
+	budget.mu.Lock()
+	defer budget.mu.Unlock()
+	if !budget.closed && budget.timer == nil && ctx.Err() == nil {
+		budget.timer = time.AfterFunc(budget.limit, budget.cancel)
+	}
+}
+
 // TestRequest shares forwarding authentication, TLS and proxy selection, but
 // never runs failover, HTTPS repair, usage accounting or config mutations.
-func (p *Proxy) TestRequest(ctx context.Context, up *config.Upstream, key, operation string, body []byte) (*http.Response, error) {
+func (p *Proxy) TestRequest(ctx context.Context, up *config.Upstream, key, operation string, body []byte) (resp *http.Response, err error) {
 	if up.AuthMode == "passthrough" {
 		return nil, fmt.Errorf("passthrough requires client credentials")
 	}
@@ -29,6 +84,31 @@ func (p *Proxy) TestRequest(ctx context.Context, up *config.Upstream, key, opera
 	if operation == "models" {
 		method = http.MethodGet
 	}
+	var debugRec *debugCapture
+	debugDeferred := false
+	defer func() {
+		if debugRec == nil || debugDeferred {
+			return
+		}
+		debugDeferred = true
+		if err != nil {
+			debugRec.fail(err)
+		} else if resp == nil {
+			debugRec.fail(fmt.Errorf("empty upstream response"))
+		}
+		debugRec.finish(nil)
+	}()
+	if p != nil && (p.DebugErrors || p.debugLastMode() != "") {
+		typ := protocol.Format(operation)
+		if operation == "models" && up.Type == "anthropic" {
+			typ = "anthropic"
+		}
+		debugPath := protocol.Endpoint(up.BaseURL, operation)
+		if target, parseErr := url.Parse(debugPath); parseErr == nil {
+			debugPath = target.Path
+		}
+		debugRec = p.newOutboundDebugCapture(ctx, typ, "test_request", up.ID, operation, method, debugPath, "", nil, body)
+	}
 	r, err := http.NewRequestWithContext(ctx, method, protocol.Endpoint(up.BaseURL, operation), bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -36,9 +116,38 @@ func (p *Proxy) TestRequest(ctx context.Context, up *config.Upstream, key, opera
 	if operation == "models" {
 		r.URL.RawQuery = query
 	}
+	model := modelFromBody(body)
+	release := func() {}
+	parent, nested := ctx.Value(providerRateContextKey{}).(providerRateContext)
+	if !nested || !parent.lease || parent.key != key || keyPoolIdentity(parent.up) != keyPoolIdentity(up) {
+		release, err = p.acquireProbeCredential(ctx, up, key, model)
+		if err != nil {
+			return nil, err
+		}
+	}
+	owned := true
+	defer func() {
+		if owned {
+			release()
+		}
+	}()
+	r = withProviderRateContext(r, up, key, model, true)
+	// Catalog/capability traffic must not alter its parent's first-output clock.
+	r = r.WithContext(context.WithValue(r.Context(), keyResponseObservationKey{}, (*keyResponseObservation)(nil)))
 	format := protocol.Format(operation)
+	var observation *keyResponseObservation
+	if model != "" {
+		observation = &keyResponseObservation{up: up, model: model, fingerprint: config.KeyFingerprint(key), probe: true}
+		r = r.WithContext(context.WithValue(r.Context(), keyResponseObservationKey{}, observation))
+	}
 	if operation == "models" && up.Type == "anthropic" {
 		format = "anthropic"
+	}
+	if p.providerSessionRequired(up) {
+		r, err = withProviderSession(r, body, "probe\x00"+key)
+		if err != nil {
+			return nil, err
+		}
 	}
 	req, err := p.buildUpstreamRequest(up, format, r, body, r.URL.String(), key, nil)
 	if err != nil {
@@ -46,7 +155,29 @@ func (p *Proxy) TestRequest(ctx context.Context, up *config.Upstream, key, opera
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept-Encoding", "identity")
-	return p.httpClientFor(up.UseProxy).Do(req)
+	if debugRec != nil {
+		debugRec.setRequest(req.Method, req.URL.Path, req.Header, model)
+		debugRec.markSent()
+	}
+	client := p.httpClientFor(req.Context(), up.UseProxy)
+	armBackgroundTimeout(req.Context())
+	observation.sent()
+	resp, err = p.providerHTTPDo(client, req)
+	resp, err = p.repairTestSession(up, r, req, body, key, format, client, resp, err)
+	resp, err = p.observeProbeResponse(r, observation, operation, body, resp, err)
+	if err == nil && resp != nil {
+		if resp.Body == nil {
+			resp.Body = http.NoBody
+		}
+		resp.Body = &providerProbeBody{ReadCloser: resp.Body, p: p, up: up, key: key, model: model, status: resp.StatusCode, header: resp.Header, release: release}
+		owned = false
+		if debugRec != nil {
+			debugRec.recordStatus(resp.StatusCode, resp.Header)
+			resp.Body = &debugCaptureBody{ReadCloser: resp.Body, cap: debugRec}
+			debugDeferred = true
+		}
+	}
+	return resp, err
 }
 
 func (p *Proxy) CloseTestConnections() {
@@ -60,7 +191,8 @@ func (p *Proxy) CloseTestConnections() {
 // ---------------------------------------------------------------------------
 // proxy rotation
 
-// workingProxies returns the rotation pool (working, not excluded).
+// workingProxies returns the public/free rotation pool (working, not excluded,
+// without credentials).
 func (p *Proxy) workingProxies() []*config.ProxyEntry {
 	cfg := p.Cfg.Get()
 	if !cfg.Proxies.Enabled {
@@ -68,16 +200,13 @@ func (p *Proxy) workingProxies() []*config.ProxyEntry {
 	}
 	var out []*config.ProxyEntry
 	for _, e := range cfg.Proxies.List {
-		if e.Working && !e.Excluded {
-			out = append(out, e)
+		if e == nil || !e.Working || e.Excluded {
+			continue
 		}
-	}
-	if cfg.Proxies.Tor.Enabled {
-		port := cfg.Proxies.Tor.SOCKSPort
-		if port == 0 {
-			port = 9050
+		if parsed, err := url.Parse(strings.TrimSpace(e.URL)); err != nil || parsed.User != nil {
+			continue
 		}
-		out = append(out, &config.ProxyEntry{URL: fmt.Sprintf("socks5://127.0.0.1:%d", port), Source: "tor", Working: true})
+		out = append(out, e)
 	}
 	return out
 }
@@ -88,11 +217,11 @@ var (
 	rrKey string // rotate counter per pool identity
 )
 
-// nextProxyURL round-robins the working pool. Returns "" when no proxy.
-func (p *Proxy) nextProxyURL() string {
+// nextProxyEntry round-robins the working pool. Returns nil when no proxy.
+func (p *Proxy) nextProxyEntry() *config.ProxyEntry {
 	pool := p.workingProxies()
 	if len(pool) == 0 {
-		return ""
+		return nil
 	}
 	rrMu.Lock()
 	key := fmt.Sprintf("%p", p)
@@ -103,10 +232,7 @@ func (p *Proxy) nextProxyURL() string {
 	selected := pool[rrIdx%len(pool)]
 	rrIdx++
 	rrMu.Unlock()
-	if selected.Source == "tor" && p.tor != nil {
-		return p.tor.next(p.Cfg.Get().Proxies.Tor)
-	}
-	return selected.URL
+	return selected
 }
 
 // ---------------------------------------------------------------------------
@@ -129,18 +255,24 @@ const (
 // same round-robin selection as before is preserved — each call to
 // nextProxyURL still advances the rotation index — but the resulting client
 // is cached and its connections reused across requests to that same proxy.
-func (p *Proxy) httpClientFor(useProxy bool) *http.Client {
-	key := directClientKey
+func (p *Proxy) httpClientFor(ctx context.Context, useProxy bool) *http.Client {
 	proxyURL := ""
 	if useProxy && p.Cfg.Get().Proxies.Enabled {
-		if pu := p.nextProxyURL(); pu != "" {
-			proxyURL = pu
-			key = pu
+		if entry := p.nextProxyEntry(); entry != nil {
+			proxyURL = entry.URL
 		}
+	}
+	return p.httpClientForRoute(proxyURL, "", p.Cfg.Get().ModelDiscovery.IgnoreCertErrors)
+}
+
+func (p *Proxy) httpClientForRoute(proxyURL, kind string, ignoreCertErrors bool) *http.Client {
+	key := directClientKey
+	if proxyURL != "" {
+		key = kind + proxyURL
 	}
 	// cert-ignore toggles the TLS layer: keep a separate pooled client so a
 	// runtime settings change can't reuse a client built for the other mode.
-	if p.Cfg.Get().ModelDiscovery.IgnoreCertErrors {
+	if ignoreCertErrors {
 		key = "insecure|" + key
 	}
 
@@ -166,7 +298,7 @@ func (p *Proxy) httpClientFor(useProxy bool) *http.Client {
 		ExpectContinueTimeout: 1 * time.Second,
 		ForceAttemptHTTP2:     true,
 	}
-	if p.Cfg.Get().ModelDiscovery.IgnoreCertErrors {
+	if ignoreCertErrors {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
 	if proxyURL != "" {

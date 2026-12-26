@@ -15,6 +15,25 @@ import (
 const maxPublicProxySources = 20
 const maxPublicProxyCandidates = 500
 
+// DefaultPublicProxySources are built-in free public proxy feeds used when the
+// operator leaves custom public proxy list URLs empty.
+var DefaultPublicProxySources = []string{
+	"https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=10000&country=all&ssl=all&anonymity=all",
+	"https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&timeout=10000&country=all",
+	"https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
+	"https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt",
+	"https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
+	"https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt",
+}
+
+func defaultSchemeForProxySource(source string) string {
+	lower := strings.ToLower(source)
+	if strings.Contains(lower, "socks5") {
+		return "socks5"
+	}
+	return "http"
+}
+
 func (s *Server) fetchPublicProxies(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Sources []string `json:"sources"`
@@ -30,7 +49,11 @@ func (s *Server) fetchPublicProxies(w http.ResponseWriter, r *http.Request) {
 	sources := make([]string, 0, len(in.Sources))
 	seenSources := map[string]bool{}
 	for _, raw := range in.Sources {
-		parsed, err := url.Parse(strings.TrimSpace(raw))
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		parsed, err := url.Parse(raw)
 		if err != nil || parsed == nil || parsed.Hostname() == "" || parsed.User != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 			s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "public list URLs must be HTTP(S) URLs without credentials"})
 			return
@@ -47,6 +70,11 @@ func (s *Server) fetchPublicProxies(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	usingDefaults := len(sources) == 0
+	fetchSources := sources
+	if usingDefaults {
+		fetchSources = append([]string(nil), DefaultPublicProxySources...)
+	}
 	client := &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 3 || (req.URL.Scheme != "http" && req.URL.Scheme != "https") {
 			return http.ErrUseLastResponse
@@ -56,7 +84,7 @@ func (s *Server) fetchPublicProxies(w http.ResponseWriter, r *http.Request) {
 	proxies := make([]string, 0)
 	seenProxies := map[string]bool{}
 	errorsBySource := []string{}
-	for index, source := range sources {
+	for index, source := range fetchSources {
 		request, err := http.NewRequestWithContext(r.Context(), http.MethodGet, source, nil)
 		if err != nil {
 			errorsBySource = append(errorsBySource, fmt.Sprintf("List %d: invalid URL", index+1))
@@ -73,12 +101,13 @@ func (s *Server) fetchPublicProxies(w http.ResponseWriter, r *http.Request) {
 			errorsBySource = append(errorsBySource, fmt.Sprintf("List %d: HTTP, read, or size failure", index+1))
 			continue
 		}
+		fallbackScheme := defaultSchemeForProxySource(source)
 		for _, line := range strings.Split(string(body), "\n") {
 			line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
 			if line == "" || strings.HasPrefix(line, "#") {
 				continue
 			}
-			normalized, err := normalizeAdminProxyURL(line)
+			normalized, err := normalizePublicProxyURL(line, fallbackScheme)
 			if err != nil || seenProxies[normalized] {
 				continue
 			}
@@ -92,5 +121,33 @@ func (s *Server) fetchPublicProxies(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	s.writeJSON(w, http.StatusOK, map[string]any{"proxies": proxies, "sources": sources, "errors": errorsBySource})
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"proxies":        proxies,
+		"sources":        fetchSources,
+		"using_defaults": usingDefaults,
+		"errors":         errorsBySource,
+	})
+}
+
+func (s *Server) pruneDeadProxies(w http.ResponseWriter, r *http.Request) {
+	removed := 0
+	remaining := 0
+	err := s.Cfg.Update(func(c *config.Config) error {
+		kept := make([]*config.ProxyEntry, 0, len(c.Proxies.List))
+		for _, e := range c.Proxies.List {
+			if e != nil && e.Working && !e.Excluded {
+				kept = append(kept, e)
+			} else {
+				removed++
+			}
+		}
+		c.Proxies.List = kept
+		remaining = len(kept)
+		return nil
+	})
+	if err != nil {
+		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"ok": "pruned", "removed": removed, "remaining": remaining})
 }

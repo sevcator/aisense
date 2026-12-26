@@ -29,15 +29,15 @@ type credentialSnapshot struct {
 	Upstreams     map[string]upstreamCredentials `json:"upstreams"`
 	Proxies       map[string]string              `json:"proxies"`
 	PublicSources map[string]string              `json:"public_sources,omitempty"`
-	TorConfig     string                         `json:"tor_config,omitempty"`
 }
 
 type adminCredentials struct {
-	Username        string `json:"username,omitempty"`
-	Password        string `json:"password,omitempty"`
-	Token           string `json:"token,omitempty"`
-	TOTPSecret      string `json:"totp_secret,omitempty"`
-	TOTPLastCounter int64  `json:"totp_last_counter,omitempty"`
+	Username           string `json:"username,omitempty"`
+	Password           string `json:"password,omitempty"`
+	Token              string `json:"token,omitempty"`
+	KeyManagementToken string `json:"key_management_token,omitempty"`
+	TOTPSecret         string `json:"totp_secret,omitempty"`
+	TOTPLastCounter    int64  `json:"totp_last_counter,omitempty"`
 }
 
 type upstreamCredentials struct {
@@ -80,7 +80,8 @@ func splitCredentials(cfg *Config) (*Config, credentialSnapshot, error) {
 	secrets := credentialSnapshot{
 		Admin: adminCredentials{
 			Username: cfg.Server.Admin.Username, Password: cfg.Server.Admin.Password,
-			Token: cfg.Server.Admin.Token, TOTPSecret: cfg.Server.Admin.TOTPSecret,
+			Token: cfg.Server.Admin.Token, KeyManagementToken: cfg.Server.Admin.KeyManagementToken,
+			TOTPSecret:      cfg.Server.Admin.TOTPSecret,
 			TOTPLastCounter: cfg.Server.Admin.TOTPLastCounter,
 		},
 		ClientKeys: make(map[string]string),
@@ -90,6 +91,7 @@ func splitCredentials(cfg *Config) (*Config, credentialSnapshot, error) {
 	public.Server.Admin.Username = ""
 	public.Server.Admin.Password = ""
 	public.Server.Admin.Token = ""
+	public.Server.Admin.KeyManagementToken = ""
 	public.Server.Admin.TOTPSecret = ""
 	public.Server.Admin.TOTPLastCounter = 0
 	public.APIKeys = make([]*APIKey, len(cfg.APIKeys))
@@ -134,8 +136,6 @@ func splitCredentials(cfg *Config) (*Config, credentialSnapshot, error) {
 		secrets.Upstreams[id] = saved
 	}
 	public.Proxies.List = make([]*ProxyEntry, len(cfg.Proxies.List))
-	secrets.TorConfig = cfg.Proxies.Tor.Config
-	public.Proxies.Tor.Config = ""
 	public.Proxies.PublicSources = make([]string, len(cfg.Proxies.PublicSources))
 	for i, source := range cfg.Proxies.PublicSources {
 		if clean, sensitive := redactCredentialURL(source); sensitive {
@@ -163,12 +163,10 @@ func splitCredentials(cfg *Config) (*Config, credentialSnapshot, error) {
 }
 
 func applyCredentials(cfg *Config, secrets credentialSnapshot) error {
-	if secrets.TorConfig != "" {
-		cfg.Proxies.Tor.Config = secrets.TorConfig
-	}
 	cfg.Server.Admin.Username = secrets.Admin.Username
 	cfg.Server.Admin.Password = secrets.Admin.Password
 	cfg.Server.Admin.Token = secrets.Admin.Token
+	cfg.Server.Admin.KeyManagementToken = secrets.Admin.KeyManagementToken
 	cfg.Server.Admin.TOTPSecret = secrets.Admin.TOTPSecret
 	cfg.Server.Admin.TOTPLastCounter = secrets.Admin.TOTPLastCounter
 	for i, key := range cfg.APIKeys {
@@ -234,20 +232,21 @@ func applyCredentials(cfg *Config, secrets credentialSnapshot) error {
 	return nil
 }
 
-func readCredentialStore(path string) (credentialStore, error) {
+func readCredentialStore(path string) (credentialStore, bool, error) {
 	data, err := os.ReadFile(credentialsPath(path))
 	if err != nil {
-		return credentialStore{}, err
+		return credentialStore{}, false, err
 	}
-	plain, err := vault.Open(data)
+	dir := filepath.Dir(path)
+	plain, err := vault.OpenInDir(dir, data)
 	if err != nil {
-		return credentialStore{}, err
+		return credentialStore{}, false, err
 	}
 	var store credentialStore
 	if err := json.Unmarshal(plain, &store); err != nil {
-		return credentialStore{}, err
+		return credentialStore{}, false, err
 	}
-	return store, nil
+	return store, vault.NeedsMigration(dir, data), nil
 }
 
 func readConfig(path string, cfg *Config) ([]byte, bool, error) {
@@ -255,17 +254,22 @@ func readConfig(path string, cfg *Config) ([]byte, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	plain, sealed, err := vault.OpenOrPlain(raw)
+	dir := filepath.Dir(path)
+	plain, sealed, err := vault.OpenOrPlainInDir(dir, raw)
 	if err != nil {
 		return nil, false, err
 	}
 	if err := json.Unmarshal(plain, cfg); err != nil {
 		return nil, false, fmt.Errorf("parse %s: %w", path, err)
 	}
+	needsVaultMigration := sealed
 	if cfg.CredentialsRevision != "" {
-		store, err := readCredentialStore(path)
+		store, migrateStore, err := readCredentialStore(path)
 		if err != nil {
 			return nil, false, fmt.Errorf("read credentials for %s: %w", path, err)
+		}
+		if migrateStore {
+			needsVaultMigration = true
 		}
 		secrets, ok := store.Versions[cfg.CredentialsRevision]
 		if !ok {
@@ -275,7 +279,7 @@ func readConfig(path string, cfg *Config) ([]byte, bool, error) {
 			return nil, false, err
 		}
 	}
-	return plain, sealed, nil
+	return plain, needsVaultMigration, nil
 }
 
 func newCredentialRevision() (string, error) {
@@ -295,32 +299,41 @@ func writeSplit(path string, cfg *Config, lastWritten []byte) ([]byte, error) {
 	}
 	store := credentialStore{Versions: make(map[string]credentialSnapshot)}
 	var previous credentialSnapshot
+	needsReseal := false
 	if cfg.CredentialsRevision != "" {
-		store, err = readCredentialStore(path)
+		var migrateStore bool
+		store, migrateStore, err = readCredentialStore(path)
 		if err != nil {
 			return nil, fmt.Errorf("read credentials: %w", err)
 		}
+		needsReseal = migrateStore
 		var ok bool
 		previous, ok = store.Versions[cfg.CredentialsRevision]
 		if !ok {
 			return nil, fmt.Errorf("credentials revision %q is unavailable", cfg.CredentialsRevision)
 		}
 	}
-	if cfg.CredentialsRevision == "" || !reflect.DeepEqual(previous, secrets) {
-		revision, err := newCredentialRevision()
-		if err != nil {
-			return nil, err
-		}
-		versions := map[string]credentialSnapshot{revision: secrets}
-		if cfg.CredentialsRevision != "" {
-			versions[cfg.CredentialsRevision] = previous
+	if cfg.CredentialsRevision == "" || !reflect.DeepEqual(previous, secrets) || needsReseal {
+		revision := cfg.CredentialsRevision
+		versions := map[string]credentialSnapshot{}
+		if revision == "" || !reflect.DeepEqual(previous, secrets) {
+			revision, err = newCredentialRevision()
+			if err != nil {
+				return nil, err
+			}
+			versions[revision] = secrets
+			if cfg.CredentialsRevision != "" {
+				versions[cfg.CredentialsRevision] = previous
+			}
+		} else {
+			versions = store.Versions
 		}
 		store.Versions = versions
 		payload, err := json.Marshal(store)
 		if err != nil {
 			return nil, err
 		}
-		if err := vault.WriteSealed(credentialsPath(path), payload); err != nil {
+		if err := vault.WriteSealedInDir(filepath.Dir(path), credentialsPath(path), payload); err != nil {
 			return nil, fmt.Errorf("write credentials: %w", err)
 		}
 		cfg.CredentialsRevision = revision

@@ -35,8 +35,15 @@ var variantSuffixWords = map[string]bool{
 	"small": true, "mini": true, "nano": true, "lite": true,
 	"tiny": true, "micro": true,
 	"minimal": true, "low": true, "medium": true, "high": true,
-	"xhigh": true, "max": true,
+	"xhigh": true, "max": true, "ultra": true,
 	"extra": true, "extended": true, "thinking": true,
+	"nothinking": true,
+	"codex":      true, "coding": true, "code": true,
+	"batch": true, "pro": true, "compact": true,
+	"chat": true, "latest": true, "all": true, "preview": true,
+	"instruct": true, "it": true, "plus": true, "beta": true,
+	"reasoning": true, "reasoner": true, "highspeed": true,
+	"long": true, "online": true,
 }
 
 // SplitVariant strips recognized trailing variant suffixes from a model name
@@ -46,6 +53,11 @@ var variantSuffixWords = map[string]bool{
 // counts as a variant suffix.
 func SplitVariant(name string, includeFast bool) (string, []string) {
 	base := strings.ToLower(strings.TrimSpace(BaseName(name)))
+	var dateSuffix string
+	if m := dateSuffixRE.FindStringSubmatch(base); m != nil {
+		dateSuffix = m[1]
+		base = base[:len(base)-len(m[0])]
+	}
 	parts := strings.Split(base, "-")
 	var suffixes []string
 	for len(parts) > 1 {
@@ -56,13 +68,10 @@ func SplitVariant(name string, includeFast bool) (string, []string) {
 		suffixes = append([]string{last}, suffixes...)
 		parts = parts[:len(parts)-1]
 	}
+	if dateSuffix != "" {
+		suffixes = append(suffixes, dateSuffix)
+	}
 	return strings.Join(parts, "-"), suffixes
-}
-
-// IsVariant reports whether name ends with a recognized variant suffix.
-func IsVariant(name string, includeFast bool) bool {
-	_, suffixes := SplitVariant(name, includeFast)
-	return len(suffixes) > 0
 }
 
 // effortSuffixes maps a client reasoning effort to the ordered list of
@@ -74,8 +83,9 @@ var effortSuffixes = map[string][]string{
 	"low":     {"low"},
 	"medium":  {"medium"},
 	"high":    {"high"},
-	"xhigh":   {"max", "high"},
-	"max":     {"max", "high"},
+	"xhigh":   {"ultra", "max", "high"},
+	"max":     {"ultra", "max", "high"},
+	"ultra":   {"ultra", "max", "high"},
 }
 
 type Catalog struct {
@@ -102,32 +112,17 @@ var synonymFamilies = []synonymFamily{
 			"claude-4.6-opus",
 		},
 	},
-}
-
-func BaseName(model string) string {
-	model = strings.TrimSpace(model)
-	if i := strings.LastIndex(model, "/"); i >= 0 && i < len(model)-1 {
-		model = model[i+1:]
-	}
-	return strings.TrimSpace(model)
-}
-
-// agentPrefixes mark account-bound agent routes (Antigravity and similar).
-// "ag/claude-opus-4.6" is served by a different backend than
-// "claude-opus-4.6": it must stay a distinct visible model, never merge into
-// the generic family, and keep its prefix in listings and routing.
-var agentPrefixes = []string{"ag/", "antigravity/"}
-
-// AgentPrefix returns the lowercase agent-route prefix of model ("ag/",
-// "antigravity/") or "" when the name carries no such prefix.
-func AgentPrefix(model string) string {
-	name := strings.ToLower(strings.TrimSpace(model))
-	for _, prefix := range agentPrefixes {
-		if strings.HasPrefix(name, prefix) {
-			return prefix
-		}
-	}
-	return ""
+	// Provider-specific coding routes are the same public model: requests for
+	// deepseek-v4-flash route to deepseek-v4-flash-for-coding when an upstream
+	// advertises only the coding spelling, and vice versa.
+	{
+		Canonical: "deepseek-v4-flash",
+		Forms:     []string{"deepseek-v4-flash", "deepseek-v4-flash-for-coding"},
+	},
+	{
+		Canonical: "deepseek-v4-pro",
+		Forms:     []string{"deepseek-v4-pro", "deepseek-v4-pro-for-coding"},
+	},
 }
 
 func stripThinking(name string) string {
@@ -220,7 +215,8 @@ func synonymForKey(key string) (synonymFamily, bool) {
 }
 
 // FamilyKey is the routing identity shared by discovery, lists, policy, and
-// forwarding. Provider paths, case, thinking suffixes, and punctuation do not
+// forwarding. Provider paths, delivery tags, weight extensions, case, thinking
+// suffixes, and punctuation do not
 // affect the family. Agent route prefixes (ag/, antigravity/) are wrappers:
 // the model name is the last path segment, and prefixed raw routes simply
 // become additional routes of the same family (the proxy sanitizes them).
@@ -244,6 +240,7 @@ func DisplayName(model string) string {
 
 func buildDisplayName(model string) string {
 	name := strings.ToLower(stripThinking(BaseName(model)))
+	name, quantization := splitQuantization(name)
 	var normalized strings.Builder
 	lastDash := false
 	for _, r := range name {
@@ -263,13 +260,19 @@ func buildDisplayName(model string) string {
 		if name[i] == '-' && i > 0 && i+1 < len(name) &&
 			digit(name[i-1]) && digit(name[i+1]) &&
 			(i < 2 || !digit(name[i-2])) &&
-			(i+2 >= len(name) || !digit(name[i+2])) {
+			(i+2 >= len(name) || !digit(name[i+2])) && !startsParameterSize(name[i+1:]) {
 			out.WriteByte('.')
 			continue
 		}
 		out.WriteByte(name[i])
 	}
 	display := out.String()
+	if quantization != "" {
+		if display != "" {
+			display += "-"
+		}
+		display += quantization
+	}
 	if family, ok := synonymForKey(basicFamilyKey(display)); ok {
 		return family.Canonical
 	}
@@ -543,7 +546,7 @@ func canonicalForCatalog(models []string, aliases map[string][]string, requested
 
 type rankedRoute struct {
 	raw   string
-	score [5]int
+	score [6]int
 }
 
 func numericHyphenName(name string) string {
@@ -584,7 +587,7 @@ func synthesizedCandidates(canonical string, routes []string, preferThinking boo
 		if IsThinking(route) {
 			hasThinking = true
 		}
-		if !strings.Contains(strings.TrimSpace(route), "/") {
+		if strings.TrimSpace(route) == BaseName(route) {
 			hasBare = true
 		}
 	}
@@ -623,7 +626,12 @@ func ForcedCandidates(model string) []string {
 // builds it otherwise. Saving a config runs this for every upstream, so the
 // common case must not rebuild anything.
 func Normalize(models []string, aliases map[string][]string) ([]string, map[string][]string) {
-	models, aliases = normalizedCatalog(models, aliases)
+	if inputs, kept, rebuild := canonicalGroupingInputs(models, aliases); rebuild {
+		catalog := Build(inputs, kept)
+		models, aliases = catalog.Models, catalog.Aliases
+	} else {
+		models, aliases = normalizedCatalog(models, aliases)
+	}
 	for canonical, routes := range aliases {
 		if len(routes) == 1 && routes[0] == canonical {
 			delete(aliases, canonical)
@@ -635,34 +643,25 @@ func Normalize(models []string, aliases map[string][]string) ([]string, map[stri
 func normalizedCatalog(models []string, aliases map[string][]string) ([]string, map[string][]string) {
 	normalized := aliases != nil
 	if normalized {
-		for canonical := range aliases {
-			found := false
-			for _, model := range models {
-				if model == canonical {
-					found = true
-					break
-				}
-			}
-			if !found {
-				normalized = false
-				break
-			}
-		}
+		// Routing calls this repeatedly for the same catalog. Index membership
+		// once per check instead of comparing every alias against every model.
+		present := make(map[string]bool, len(models))
 		for _, model := range models {
+			present[model] = true
 			if model != "*" && IsMetaName(model) {
 				normalized = false
 				break
 			}
-			if len(aliases[model]) == 0 {
-				for canonical, routes := range aliases {
-					if canonical != model {
-						for _, raw := range routes {
-							if raw == model {
-								normalized = false
-								break
-							}
-						}
-					}
+		}
+		for canonical, routes := range aliases {
+			if !normalized || !present[canonical] {
+				normalized = false
+				break
+			}
+			for _, raw := range routes {
+				if raw != canonical && present[raw] && len(aliases[raw]) == 0 {
+					normalized = false
+					break
 				}
 			}
 		}
@@ -722,10 +721,11 @@ func Candidates(models []string, aliases map[string][]string, requested string, 
 	requestedDisplay := DisplayName(requested)
 	ranked := make([]rankedRoute, 0, len(preferred))
 	for i, raw := range preferred {
-		ranked = append(ranked, rankedRoute{raw: raw, score: [5]int{
+		ranked = append(ranked, rankedRoute{raw: raw, score: [6]int{
 			boolInt(!strings.EqualFold(BaseName(raw), requestedBase)),
 			boolInt(DisplayName(raw) != requestedDisplay),
 			strings.Count(raw, "/"),
+			SpellingStemRank(raw, requested),
 			len(raw),
 			i,
 		}})
@@ -749,6 +749,14 @@ func Candidates(models []string, aliases map[string][]string, requested string, 
 			}
 		}
 	}
+	if len(ForcedCandidates(canonical)) == 0 && FamilyKey(canonical) == FamilyKey(requested) {
+		canonStem := SpellingStemRank(canonical, requested)
+		for _, route := range ranked {
+			if strings.Count(route.raw, "/") == 0 && SpellingStemRank(route.raw, requested) < canonStem {
+				out = appendUnique(out, seen, route.raw)
+			}
+		}
+	}
 	for _, route := range generated {
 		out = appendUnique(out, seen, route)
 	}
@@ -761,7 +769,7 @@ func Candidates(models []string, aliases map[string][]string, requested string, 
 // effortWords are the variant suffixes that express a reasoning effort level.
 var effortWords = map[string]bool{
 	"minimal": true, "low": true, "medium": true, "high": true,
-	"xhigh": true, "max": true,
+	"xhigh": true, "max": true, "ultra": true,
 }
 
 // BoostedVariantCandidates returns only advertised routes in preference order.
@@ -778,7 +786,12 @@ func BoostedVariantCandidates(models []string, aliases map[string][]string, requ
 	var out []string
 	seen := map[string]bool{}
 	for _, suffix := range boost {
-		variant := base + "-" + suffix
+		var variant string
+		if strings.HasPrefix(suffix, "^") {
+			variant = suffix[1:] + "-" + base
+		} else {
+			variant = base + "-" + suffix
+		}
 		// Only boost onto variants that actually exist in this catalog;
 		// wildcard passthrough must not fabricate variant routes.
 		if _, ok := canonicalForCatalog(models, aliases, variant); !ok {

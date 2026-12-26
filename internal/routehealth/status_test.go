@@ -65,6 +65,38 @@ func TestSnapshotSameClockFailureStillNeedsRevalidation(t *testing.T) {
 	}
 }
 
+func TestMarkVerifiedYieldsToLaterFailures(t *testing.T) {
+	now := time.Unix(10000, 0)
+	verified := now.Add(-time.Minute)
+
+	m := New()
+	m.now = func() time.Time { return now }
+	up := testUp("verified", 1)
+	if !m.MarkVerified(up, verified) || m.Snapshot([]*config.Upstream{up})[0].Status != "available" {
+		t.Fatal("verified inference not shown as available")
+	}
+
+	m = New()
+	m.now = func() time.Time { return now }
+	m.MarkFailure(up, "model", Model, -time.Second, "failed after the test")
+	if m.MarkVerified(up, verified) || m.Snapshot([]*config.Upstream{up})[0].Status == "available" {
+		t.Fatal("an older verification hid a later failure")
+	}
+
+	m = New()
+	m.now = func() time.Time { return now }
+	m.MarkFailure(up, "model", Global, time.Hour, "endpoint cooling")
+	if m.MarkVerified(up, now) || m.Snapshot([]*config.Upstream{up})[0].Status != "unavailable" {
+		t.Fatal("verification lifted an active endpoint cooldown")
+	}
+
+	m = New()
+	m.now = func() time.Time { return now }
+	if m.MarkVerified(up, now.Add(time.Minute)) || m.MarkVerified(up, time.Time{}) {
+		t.Fatal("future or missing verification time accepted")
+	}
+}
+
 func TestSnapshotKeepsFailuresForCurrentRawAliases(t *testing.T) {
 	m := New()
 	up := testUp("alias", 1)
