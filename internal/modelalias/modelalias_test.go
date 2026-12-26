@@ -2,6 +2,7 @@ package modelalias
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -113,6 +114,37 @@ func TestSemanticFamiliesReorderAndMergeUnambiguousShorthands(t *testing.T) {
 	modified := Build([]string{"claude-opus-4.6", "claude-opus-4.6-high"}, nil)
 	if len(modified.Models) != 2 {
 		t.Fatalf("quality modifier was treated as shorthand: %#v", modified.Models)
+	}
+}
+
+func TestDeepSeekCodingRoutesAliasBaseModelNames(t *testing.T) {
+	if !Matches("deepseek-v4-flash", "deepseek-v4-flash-for-coding") ||
+		!Matches("deepseek-v4-pro", "deepseek-v4-pro-for-coding") {
+		t.Fatal("coding routes should share their base model family")
+	}
+	if got := DisplayName("deepseek-v4-flash-for-coding"); got != "deepseek-v4-flash" {
+		t.Fatalf("flash display = %q", got)
+	}
+	if got := DisplayName("deepseek-v4-pro-for-coding"); got != "deepseek-v4-pro" {
+		t.Fatalf("pro display = %q", got)
+	}
+	catalog := Build([]string{"deepseek-v4-flash-for-coding", "deepseek-v4-pro-for-coding"}, nil)
+	if got := strings.Join(catalog.Models, ","); got != "deepseek-v4-flash,deepseek-v4-pro" {
+		t.Fatalf("canonical models = %q", got)
+	}
+	if got := catalog.Aliases["deepseek-v4-flash"]; len(got) != 1 || got[0] != "deepseek-v4-flash-for-coding" {
+		t.Fatalf("flash aliases = %#v", got)
+	}
+	if got := catalog.Aliases["deepseek-v4-pro"]; len(got) != 1 || got[0] != "deepseek-v4-pro-for-coding" {
+		t.Fatalf("pro aliases = %#v", got)
+	}
+	flash := Candidates(catalog.Models, catalog.Aliases, "deepseek-v4-flash", false)
+	if len(flash) != 1 || flash[0] != "deepseek-v4-flash-for-coding" {
+		t.Fatalf("flash candidates = %#v", flash)
+	}
+	pro := Candidates(catalog.Models, catalog.Aliases, "deepseek-v4-pro", false)
+	if len(pro) != 1 || pro[0] != "deepseek-v4-pro-for-coding" {
+		t.Fatalf("pro candidates = %#v", pro)
 	}
 }
 
@@ -282,8 +314,8 @@ func TestVariantSuffixesFor(t *testing.T) {
 		{"medium", false, "medium"},
 		{"high", false, "high"},
 		{"minimal", false, "minimal"},
-		{"xhigh", false, "max,high"},
-		{"max", false, "max,high"},
+		{"xhigh", false, "ultra,max,high"},
+		{"max", false, "ultra,max,high"},
 		{"", true, "fast"},
 		{"low", true, "low-fast,fast-low,low,fast"},
 		{"bogus", false, ""},
@@ -417,5 +449,26 @@ func TestAgentRoutesMergeIntoBareModelFamily(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("ag/ raw route lost: %#v", routes)
+	}
+}
+
+func TestCandidatesRespectSpellingStemOrder(t *testing.T) {
+	catalog := Build([]string{
+		"sonnet4.6",
+		"claude-4.6-sonnet",
+		"claude-4-6-sonnet",
+		"claude-sonnet-4-6",
+		"claude-sonnet-4.6",
+	}, nil)
+	got := Candidates(catalog.Models, catalog.Aliases, "claude-sonnet-4.6", false)
+	want := []string{
+		"claude-sonnet-4.6",
+		"claude-sonnet-4-6",
+		"claude-4-6-sonnet",
+		"claude-4.6-sonnet",
+		"sonnet4.6",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Candidates(claude-sonnet-4.6) = %v, want %v", got, want)
 	}
 }

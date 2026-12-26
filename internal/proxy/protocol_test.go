@@ -25,9 +25,12 @@ func protocolGateway(t *testing.T, upstreams ...*config.Upstream) *Proxy {
 		t.Fatal(err)
 	}
 	err = cfg.Update(func(c *config.Config) error {
+		// Most regressions below verify the sequential policy explicitly.
+		// Parallel search has separate adversarial integration coverage.
+		c.Routing.ParallelUpstreams = 1
 		c.APIKeys = []*config.APIKey{{ID: "client", Key: "client-key", Enabled: true}}
 		c.Upstreams = upstreams
-		c.Hitchance.RetryCycles = 1
+
 		return nil
 	})
 	if err != nil {
@@ -144,6 +147,34 @@ func TestAutomaticProtocolTranslationEndToEnd(t *testing.T) {
 	}
 }
 
+func TestModelArtsInvalidModelErrorIsReturnedWithoutFallback(t *testing.T) {
+	var modelArtsCalls, fallbackCalls atomic.Int32
+	modelArts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		modelArtsCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"error":{"code":"ModelArts.81009","message":"Invalid model.","param":null,"type":"NotFound"},"error_code":"ModelArts.81009","error_msg":"Invalid model.","span_id":"fixture-span"}`)
+	}))
+	defer modelArts.Close()
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackCalls.Add(1)
+		_, _ = io.WriteString(w, openaiReply)
+	}))
+	defer fallback.Close()
+
+	p := protocolGateway(t,
+		&config.Upstream{ID: "modelarts", Name: "ModelArts", Type: "openai", BaseURL: modelArts.URL, Enabled: true, AuthMode: "none", Models: []string{"modelarts-model"}, Priority: 1},
+		&config.Upstream{ID: "fallback", Name: "Fallback", Type: "openai", BaseURL: fallback.URL, Enabled: true, AuthMode: "none", Models: []string{"modelarts-model"}, Priority: 2},
+	)
+	response := protocolRequest(p, "openai", `{"model":"modelarts-model","messages":[{"role":"user","content":"Hello."}]}`)
+	if response.Code != http.StatusNotFound || !strings.Contains(response.Body.String(), `"code":"ModelArts.81009"`) || !strings.Contains(response.Body.String(), `"message":"Invalid model."`) {
+		t.Fatalf("provider error was not preserved: status=%d body=%s", response.Code, response.Body.String())
+	}
+	if modelArtsCalls.Load() != 1 || fallbackCalls.Load() != 0 {
+		t.Fatalf("invalid-model error was hidden by fallback: ModelArts=%d fallback=%d", modelArtsCalls.Load(), fallbackCalls.Load())
+	}
+}
+
 func TestNativeDualStackIgnoresLegacyHint(t *testing.T) {
 	for _, typ := range []string{"openai", "anthropic"} {
 		t.Run(typ, func(t *testing.T) {
@@ -164,7 +195,7 @@ func TestNativeDualStackIgnoresLegacyHint(t *testing.T) {
 				io.WriteString(w, body)
 			}))
 			defer api.Close()
-			p := protocolGateway(t, &config.Upstream{ID: "up", Type: hint, BaseURL: api.URL + "/v1", Models: []string{"m"}, Enabled: true})
+			p := protocolGateway(t, &config.Upstream{AuthMode: "none", ID: "up", Type: hint, BaseURL: api.URL + "/v1", Models: []string{"m"}, Enabled: true})
 			w := protocolRequest(p, typ, `{"model":"m","messages":[],"provider_extension":{"preserved":true}}`)
 			if w.Code != 200 || w.Body.String() != body || calls.Load() != 1 {
 				t.Fatalf("native passthrough: %d %s calls=%d", w.Code, w.Body.String(), calls.Load())
@@ -192,7 +223,7 @@ func TestCrossFormatErrorsNativeOnlyAndUnsupportedFeatures(t *testing.T) {
 		io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"bad tools"}}`)
 	}))
 	defer api.Close()
-	p := protocolGateway(t, &config.Upstream{ID: "up", BaseURL: api.URL + "/v1/messages", Models: []string{"m"}, Enabled: true})
+	p := protocolGateway(t, &config.Upstream{AuthMode: "none", ID: "up", BaseURL: api.URL + "/v1/messages", Models: []string{"m"}, Enabled: true})
 	w := protocolRequest(p, "openai", `{"model":"m","messages":[]}`)
 	if w.Code != 400 || strings.Contains(w.Body.String(), `"type":"error"`) || !strings.Contains(w.Body.String(), "bad tools") {
 		t.Fatal(w.Code, w.Body.String())
@@ -213,6 +244,9 @@ func TestCrossFormatErrorsNativeOnlyAndUnsupportedFeatures(t *testing.T) {
 }
 
 func TestConvertedStreamFailureNeverRetriesAfterCommit(t *testing.T) {
+	defer func(old time.Duration) { streamHoldTime = old }(streamHoldTime)
+	const hold = 50 * time.Millisecond
+	streamHoldTime = hold
 	var calls atomic.Int32
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/messages" {
@@ -229,11 +263,14 @@ func TestConvertedStreamFailureNeverRetriesAfterCommit(t *testing.T) {
 		calls.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
 		io.WriteString(w, strings.Split(anthropicStream, "event: content_block_start")[0])
+		io.WriteString(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"real answer\"}}\n\n")
 		w.(http.Flusher).Flush()
+		// The error comes after the hold has let the stream through to the client.
+		time.Sleep(4 * hold)
 		io.WriteString(w, "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"broken\"}}\n\n")
 	}))
 	defer api.Close()
-	p := protocolGateway(t, &config.Upstream{ID: "up", BaseURL: api.URL + "/v1", Models: []string{"m"}, Enabled: true})
+	p := protocolGateway(t, &config.Upstream{AuthMode: "none", ID: "up", BaseURL: api.URL + "/v1", Models: []string{"m"}, Enabled: true})
 	w := protocolRequest(p, "openai", `{"model":"m","stream":true,"messages":[]}`)
 	if calls.Load() != 1 || !strings.Contains(w.Body.String(), "broken") || strings.Contains(w.Body.String(), "[DONE]") {
 		t.Fatal(calls.Load(), w.Body.String())
@@ -266,7 +303,7 @@ func TestConvertedStreamCancellation(t *testing.T) {
 		close(stopped)
 	}))
 	defer api.Close()
-	p := protocolGateway(t, &config.Upstream{ID: "up", BaseURL: api.URL + "/v1", Models: []string{"m"}, Enabled: true})
+	p := protocolGateway(t, &config.Upstream{AuthMode: "none", ID: "up", BaseURL: api.URL + "/v1", Models: []string{"m"}, Enabled: true})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"m","stream":true,"messages":[]}`)).WithContext(ctx)
@@ -315,7 +352,7 @@ func TestConvertedStreamFailoverBeforeCommit(t *testing.T) {
 		io.WriteString(w, openaiStream)
 	}))
 	defer second.Close()
-	p := protocolGateway(t, &config.Upstream{ID: "first", Priority: 1, BaseURL: first.URL + "/v1", Models: []string{"m"}, Enabled: true}, &config.Upstream{ID: "second", Priority: 2, BaseURL: second.URL + "/v1", Models: []string{"m"}, Enabled: true})
+	p := protocolGateway(t, &config.Upstream{AuthMode: "none", ID: "first", Priority: 1, BaseURL: first.URL + "/v1", Models: []string{"m"}, Enabled: true}, &config.Upstream{AuthMode: "none", ID: "second", Priority: 2, BaseURL: second.URL + "/v1", Models: []string{"m"}, Enabled: true})
 	w := protocolRequest(p, "openai", `{"model":"m","stream":true,"messages":[]}`)
 	if w.Code != 200 || w.Body.String() != openaiStream || fallback.Load() != 1 {
 		t.Fatal(w.Code, w.Body.String(), fallback.Load())
@@ -340,12 +377,12 @@ func TestNativeStreamResponseStartTimeoutFailsOver(t *testing.T) {
 	}))
 	defer second.Close()
 	p := protocolGateway(t,
-		&config.Upstream{ID: "first", Priority: 1, BaseURL: first.URL + "/v1", Models: []string{"m"}, Enabled: true},
-		&config.Upstream{ID: "second", Priority: 2, BaseURL: second.URL + "/v1", Models: []string{"m"}, Enabled: true},
+		&config.Upstream{AuthMode: "none", ID: "first", Priority: 1, BaseURL: first.URL + "/v1", Models: []string{"m"}, Enabled: true},
+		&config.Upstream{AuthMode: "none", ID: "second", Priority: 2, BaseURL: second.URL + "/v1", Models: []string{"m"}, Enabled: true},
 	)
 	if err := p.Cfg.Update(func(c *config.Config) error {
-		c.Hitchance.RetryCycles = 0
-		c.Hitchance.ResponseStartTimeoutSeconds = 1
+
+		c.Routing.ResponseStartTimeoutSeconds = 1
 		return nil
 	}); err != nil {
 		t.Fatal(err)

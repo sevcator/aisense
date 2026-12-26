@@ -119,25 +119,3 @@ func TestUnreadableCredentialsRefuseToStartInsteadOfWipingThem(t *testing.T) {
 
 // A config written before the cooling retry existed must get the default, and
 // an explicit zero must stay off.
-func TestCoolingRetryDefaultsForOlderConfigs(t *testing.T) {
-	for _, tc := range []struct {
-		name, hitchance string
-		want            int
-	}{
-		{"older config", `{"enabled":true,"retry_cycles":2}`, 60},
-		{"explicitly off", `{"enabled":true,"retry_cycles":2,"cooling_retry_seconds":0}`, 0},
-		{"explicit value", `{"enabled":true,"retry_cycles":2,"cooling_retry_seconds":45}`, 45},
-	} {
-		path := filepath.Join(t.TempDir(), "config.json")
-		if err := os.WriteFile(path, []byte(`{"hitchance":`+tc.hitchance+`}`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		manager, err := Load(path)
-		if err != nil {
-			t.Fatalf("%s: %v", tc.name, err)
-		}
-		if got := manager.Get().Hitchance.CoolingRetrySeconds; got != tc.want {
-			t.Fatalf("%s: cooling_retry_seconds = %d, want %d", tc.name, got, tc.want)
-		}
-	}
-}

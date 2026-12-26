@@ -12,21 +12,14 @@ import (
 
 // Thinking-mode providers (MiniMax M2/M3 and similar relays) reject multi-turn
 // requests whose assistant history lacks the reasoning_content their earlier
-// answers carried: "The reasoning_content in the thinking mode must be passed
-// back to the API." Chat clients routinely strip that field from stored
-// history, so a conversation that worked once starts failing on the next
-// turn. aisense bridges the gap: it remembers the reasoning_content of each
-// answer per upstream/model/key, and once a provider has demanded the field
-// it is injected back into follow-up requests before they are forwarded. A
-// request rejected with that error is retried once with the cached value (or
-// an empty string) before the 400 reaches the client.
+// answers carried. Clients may strip it from history, so aisense restores
+// captured fields by exact client/message/history identity (reasoning_history.go).
+// Every missing assistant turn is considered, not just the last one. Unknown
+// history is never filled with unrelated reasoning or a fabricated placeholder.
 
 const (
 	reasoningCacheTTL    = 2 * time.Hour
 	reasoningCacheMaxLen = 64 << 10
-	// When no captured reasoning exists (proxy restart mid-conversation), a
-	// presence-checking provider still needs a non-empty field.
-	reasoningPlaceholder = "..."
 )
 
 type reasoningCacheEntry struct {
@@ -43,7 +36,10 @@ func reasoningBackfillNeeded(body []byte) bool {
 	if !bytes.Contains(bytes.ToLower(body), []byte("reasoning_content")) {
 		return false
 	}
-	return bytes.Contains(bytes.ToLower(body), []byte("passed back"))
+	lower := bytes.ToLower(body)
+	return bytes.Contains(lower, []byte("passed back")) ||
+		bytes.Contains(lower, []byte("missing")) && bytes.Contains(lower, []byte("assistant")) ||
+		bytes.Contains(lower, []byte("required")) && bytes.Contains(lower, []byte("assistant"))
 }
 
 // extractReasoningContent pulls the assistant reasoning text out of an
@@ -146,50 +142,26 @@ func injectReasoningContent(body []byte, rc string) []byte {
 }
 
 func decodeMessages(body []byte) ([]any, bool) {
-	var doc struct {
-		Messages []any `json:"messages"`
-	}
-	if json.Unmarshal(body, &doc) != nil || doc.Messages == nil {
+	root, ok := decodeJSONValue(body)
+	if !ok {
 		return nil, false
 	}
-	return doc.Messages, true
+	doc, ok := root.(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	messages, ok := doc["messages"].([]any)
+	return messages, ok
 }
 
-// reasoningSlot identifies one conversation stream. The reasoning_content
-// belongs to the conversation, not to the upstream that happened to serve the
-// previous turn: the tier walk and health failover hop between upstreams, and
-// every one of them must see the same reasoning their predecessor produced.
+// reasoningSlot tracks a learned compatibility demand, not cached reasoning.
+// Actual reasoning values use exact history identities in reasoning_history.go.
 func (p *Proxy) reasoningSlot(model string, key *config.APIKey) string {
 	keyID := ""
 	if key != nil {
 		keyID = key.ID
 	}
 	return model + "|" + keyID
-}
-
-func (p *Proxy) rememberReasoning(model string, key *config.APIKey, rc string) {
-	if rc == "" {
-		return
-	}
-	if len(rc) > reasoningCacheMaxLen {
-		rc = rc[:reasoningCacheMaxLen]
-	}
-	p.reasoningMu.Lock()
-	defer p.reasoningMu.Unlock()
-	if p.reasoningCache == nil {
-		p.reasoningCache = map[string]reasoningCacheEntry{}
-	}
-	p.reasoningCache[p.reasoningSlot(model, key)] = reasoningCacheEntry{value: rc, at: time.Now()}
-}
-
-func (p *Proxy) cachedReasoning(model string, key *config.APIKey) (string, bool) {
-	p.reasoningMu.Lock()
-	defer p.reasoningMu.Unlock()
-	entry, ok := p.reasoningCache[p.reasoningSlot(model, key)]
-	if !ok || time.Since(entry.at) > reasoningCacheTTL {
-		return "", false
-	}
-	return entry.value, true
 }
 
 func (p *Proxy) markReasoningDemand(model string, key *config.APIKey) {
@@ -201,52 +173,46 @@ func (p *Proxy) markReasoningDemand(model string, key *config.APIKey) {
 	p.reasoningDemand[p.reasoningSlot(model, key)] = time.Now()
 }
 
-// reasoningDemanded reports whether some provider recently rejected a request
-// for missing reasoning_content. The demand flag never expires: a provider
-// that enforces the field enforces it for every turn of every conversation.
+// Compatibility demands expire; route behavior can change after an update.
 func (p *Proxy) reasoningDemanded(model string, key *config.APIKey) bool {
 	p.reasoningMu.Lock()
 	defer p.reasoningMu.Unlock()
-	_, ok := p.reasoningDemand[p.reasoningSlot(model, key)]
+	slot := p.reasoningSlot(model, key)
+	at, ok := p.reasoningDemand[slot]
+	if ok && time.Since(at) > reasoningCacheTTL {
+		delete(p.reasoningDemand, slot)
+		return false
+	}
 	return ok
 }
 
-// prepareReasoningBody returns the request body to forward: once a provider
-// has demanded reasoning_content, follow-up requests missing it get the
-// cached reasoning injected before they are sent.
+// Restore only the reasoning captured for the exact assistant message and its
+// history prefix. A model/client-wide "last reasoning" value is not evidence
+// about an earlier turn and must never be replayed in another conversation.
 func (p *Proxy) prepareReasoningBody(model string, key *config.APIKey, body []byte) []byte {
-	if !p.reasoningDemanded(model, key) || lastAssistantHasReasoning(body) {
+	if !p.reasoningDemanded(model, key) {
 		return body
 	}
-	rc, ok := p.cachedReasoning(model, key)
-	if !ok {
-		return body
-	}
-	if fixed := injectReasoningContent(body, rc); fixed != nil {
+	if fixed := p.restoreReasoningHistory(key, body); fixed != nil {
 		return fixed
 	}
 	return body
 }
 
 // retryWithReasoningBackfill re-sends a request rejected for missing
-// reasoning_content with the captured reasoning injected, or a placeholder
-// when nothing was captured (right after a proxy restart). The forward
+// reasoning_content with exact captured history fields restored. The forward
 // closure re-applies the model rewrite and resets the capture buffer. It
 // reports the replacement result, or the originals when no retry applies;
 // the caller captures the reasoning_content of a successful retry.
 func (p *Proxy) retryWithReasoningBackfill(forward func([]byte) (*forwardResult, error), model string, key *config.APIKey, body []byte, fr *forwardResult, err error) (*forwardResult, error, bool) {
-	if err != nil || fr == nil || fr.committed || fr.status != http.StatusBadRequest || !reasoningBackfillNeeded(fr.body) {
-		return fr, err, false
-	}
-	rc, ok := p.cachedReasoning(model, key)
-	if !ok {
-		rc = reasoningPlaceholder
-	}
-	fixed := injectReasoningContent(body, rc)
-	if fixed == nil {
+	if err != nil || fr == nil || fr.committed || fr.status != http.StatusBadRequest && fr.status != http.StatusUnprocessableEntity || !reasoningBackfillNeeded(fr.evidence()) {
 		return fr, err, false
 	}
 	p.markReasoningDemand(model, key)
+	fixed := p.restoreReasoningHistory(key, body)
+	if fixed == nil {
+		return fr, err, false
+	}
 	retryFr, retryErr := forward(fixed)
 	if retryErr != nil || retryFr == nil || !(retryFr.committed || (retryFr.status >= 200 && retryFr.status < 300)) {
 		return fr, err, true // keep the original 400 for the client

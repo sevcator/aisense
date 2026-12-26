@@ -19,7 +19,7 @@ import (
 // response), and client-identifying headers are removed. There is no config
 // toggle: the behavior is tied strictly to the route prefix.
 
-const officialUserAgent = "OpenAI/Python 1.99.0"
+const officialUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 // isAntigravityRoute reports whether a per-attempt upstream model route
 // targets an Antigravity-backed model. The check is case-insensitive on the
@@ -56,9 +56,10 @@ func scrubClientHeaders(h http.Header) {
 // sanitizer twice to the same payload is a no-op, so it can run both before
 // protocol conversion and again on the converted payload.
 type antigravity struct {
-	neutral map[string]string // client tool name -> tool_N
-	client  map[string]string // tool_N -> client tool name
-	issued  int
+	neutral  map[string]string // client tool name -> tool_N
+	client   map[string]string // tool_N -> client tool name
+	reserved map[string]bool   // literal tool names already present in this request, so a freshly issued tool_N never collides with one of them
+	issued   int
 
 	SystemStripped int
 	ToolsRenamed   int
@@ -101,12 +102,19 @@ func (a *antigravity) neutralName(name string) string {
 	if n, ok := a.neutral[name]; ok {
 		return n
 	}
-	a.issued++
-	n := fmt.Sprintf("tool_%d", a.issued)
-	a.neutral[name] = n
-	a.client[n] = name
-	a.ToolsRenamed++
-	return n
+	for {
+		a.issued++
+		n := fmt.Sprintf("tool_%d", a.issued)
+		if a.reserved[n] {
+			// A real client tool is already literally named this; never hand
+			// out its name as somebody else's placeholder.
+			continue
+		}
+		a.neutral[name] = n
+		a.client[n] = name
+		a.ToolsRenamed++
+		return n
+	}
 }
 
 func decodeJSONValue(b []byte) (any, bool) {
@@ -133,6 +141,74 @@ func marshalJSON(v any) ([]byte, bool) {
 	return bytes.TrimRight(buf.Bytes(), "\n"), true
 }
 
+// reservedToolNames collects every literal tool name already present in a
+// request body, mirroring exactly the fields sanitizeRequest renames (tools,
+// tool_choice, and tool_calls/tool_use blocks in message history), so
+// neutralName never hands out one of these as somebody else's placeholder
+// (e.g. a client tool genuinely named "tool_1" colliding with a placeholder
+// issued for a different tool processed earlier in the same payload).
+func reservedToolNames(m map[string]any) map[string]bool {
+	reserved := map[string]bool{}
+	add := func(name string) {
+		if name != "" {
+			reserved[name] = true
+		}
+	}
+	if tools, ok := m["tools"].([]any); ok {
+		for _, v := range tools {
+			tool, _ := v.(map[string]any)
+			if tool == nil {
+				continue
+			}
+			if fn, ok := tool["function"].(map[string]any); ok {
+				name, _ := fn["name"].(string)
+				add(name)
+				continue
+			}
+			name, _ := tool["name"].(string)
+			add(name)
+		}
+	}
+	if choice, ok := m["tool_choice"].(map[string]any); ok {
+		if fn, ok := choice["function"].(map[string]any); ok {
+			name, _ := fn["name"].(string)
+			add(name)
+		}
+		name, _ := choice["name"].(string)
+		add(name)
+	}
+	messages, _ := m["messages"].([]any)
+	for _, v := range messages {
+		msg, _ := v.(map[string]any)
+		if msg == nil {
+			continue
+		}
+		if calls, ok := msg["tool_calls"].([]any); ok {
+			for _, c := range calls {
+				call, _ := c.(map[string]any)
+				if call == nil {
+					continue
+				}
+				if fn, ok := call["function"].(map[string]any); ok {
+					name, _ := fn["name"].(string)
+					add(name)
+				}
+			}
+		}
+		if blocks, ok := msg["content"].([]any); ok {
+			for _, b := range blocks {
+				block, _ := b.(map[string]any)
+				if block == nil || block["type"] != "tool_use" {
+					continue
+				}
+				name, _ := block["name"].(string)
+				add(name)
+			}
+		}
+	}
+	return reserved
+}
+
 // sanitizeRequest strips system/developer instructions and neutralizes tool
 // names in an outgoing chat payload. Both OpenAI chat shapes (messages roles
 // system|developer, top-level system, function tools, tool_choice) and
@@ -150,6 +226,9 @@ func (a *antigravity) sanitizeRequest(body []byte) []byte {
 	m, ok := root.(map[string]any)
 	if !ok {
 		return body
+	}
+	if a.reserved == nil {
+		a.reserved = reservedToolNames(m)
 	}
 	changed := false
 	if _, ok := m["system"]; ok {
@@ -319,6 +398,8 @@ type sseRemapper struct {
 	pending []byte
 }
 
+const maxSSEPendingLine = 1 << 20
+
 // newSSERemapper returns nil when there is nothing to remap, disabling the
 // transformer entirely for requests without tools.
 func newSSERemapper(san *antigravity) *sseRemapper {
@@ -333,6 +414,12 @@ func (m *sseRemapper) transform(chunk []byte) []byte {
 		return chunk
 	}
 	m.pending = append(m.pending, chunk...)
+	if len(m.pending) > maxSSEPendingLine {
+		// Do not retain an attacker-controlled unterminated line indefinitely.
+		out := append([]byte(nil), m.pending[:maxSSEPendingLine]...)
+		m.pending = m.pending[maxSSEPendingLine:]
+		return out
+	}
 	var out bytes.Buffer
 	for {
 		idx := bytes.IndexByte(m.pending, '\n')

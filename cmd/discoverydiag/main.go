@@ -93,7 +93,7 @@ func main() {
 			counts["no_named_models"]++
 		}
 	}
-	printJSON(map[string]any{"counts": counts, "auth_modes": auth, "errors": failures, "discovery": c.ModelDiscovery, "auto_models_discovery": c.AutoModelsDiscovery, "proxy_enabled": c.Proxies.Enabled, "logging_enabled": c.LoggingEnabled})
+	printJSON(map[string]any{"counts": counts, "auth_modes": auth, "errors": failures, "discovery": c.ModelDiscovery, "auto_models_discovery": c.AutoModelsDiscovery, "proxy_enabled": c.Proxies.Enabled})
 	for _, p := range []string{"config.json", "aisense", "aisense.exe", "aisense.next.exe", "main.go", "internal/admin/upstream_models.go", "internal/ui/index.html"} {
 		if s, e := os.Stat(p); e == nil {
 			printJSON(map[string]any{"file": p, "modified": s.ModTime().UTC(), "bytes": s.Size()})

@@ -33,35 +33,6 @@ func TestLegacySealedConfigMigratesToPlainSettings(t *testing.T) {
 	}
 }
 
-func TestTorConfigStaysInCredentialVault(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.json")
-	m, err := Load(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	secret := "Bridge obfs4 bridge.example:443 password=bridge-secret"
-	if err := m.Update(func(c *Config) error {
-		c.Proxies.Tor = TorCfg{Enabled: true, SOCKSPort: 9050, RestartAfter: 25, Config: secret}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(raw), "bridge-secret") {
-		t.Fatal("Tor config leaked into plain settings")
-	}
-	reloaded, err := Load(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := reloaded.Get().Proxies.Tor.Config; got != secret {
-		t.Fatalf("Tor config after reload = %q", got)
-	}
-}
-
 func TestPublicProxySourceTokenStaysInCredentialVault(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	m, err := Load(path)
@@ -325,5 +296,52 @@ func TestMissingSettingsDoNotReplaceExistingCredentials(t *testing.T) {
 	after, err := os.ReadFile(credentialsPath(path))
 	if err != nil || !bytes.Equal(protected, after) {
 		t.Fatal("credential store changed when settings were missing")
+	}
+}
+
+func TestKeyManagementTokenIsVaultProtectedAndExportable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	m, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := "aisense_mgmt_private-test-token"
+	permissions := KeyManagementPermissions{AddAPIKeys: true, ViewAPIProviders: true}
+	if err := m.Update(func(c *Config) error {
+		c.Server.Admin.KeyManagementToken = token
+		c.Server.Admin.KeyManagementPermissions = permissions
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	public, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(public, []byte(token)) || bytes.Contains(public, []byte(`"key_management_token"`)) {
+		t.Fatal("management token leaked into the readable settings file")
+	}
+	vaultData, err := os.ReadFile(credentialsPath(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(vaultData, []byte(token)) {
+		t.Fatal("management token leaked into the credential store")
+	}
+
+	reloaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Get().Server.Admin.KeyManagementToken != token || reloaded.Get().Server.Admin.KeyManagementPermissions != permissions {
+		t.Fatal("management token or permissions did not survive reload")
+	}
+	export, err := ExportFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(export, []byte(token)) {
+		t.Fatal("complete config export omitted the management token")
 	}
 }

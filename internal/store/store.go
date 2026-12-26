@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"log"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,14 +30,16 @@ type Store struct {
 	wg    sync.WaitGroup
 }
 
+const maxUsageBuckets = 100000
+
 func New(path string) (*Store, error) {
 	s := &Store{path: path, data: map[string]*UsageRec{}, stop: make(chan struct{})}
 	raw, err := os.ReadFile(path)
 	if err == nil {
 		// Usage holds no credentials, so an unreadable file is not fatal: keep
 		// it untouched, say so, and start counting again.
-		if b, _, openErr := vault.OpenOrPlain(raw); openErr != nil {
-			log.Printf("[usage] %s belongs to another account or machine; statistics start empty: %v", path, openErr)
+		if b, _, openErr := vault.OpenOrPlainInDir(filepath.Dir(path), raw); openErr != nil {
+			log.Printf("[usage] %s could not be opened with this vault key; statistics start empty: %v", path, openErr)
 		} else {
 			_ = json.Unmarshal(b, &s.data)
 		}
@@ -74,7 +78,7 @@ func (s *Store) flush() {
 	if err != nil {
 		return
 	}
-	if err := vault.WriteSealed(s.path, plain); err != nil {
+	if err := vault.WriteSealedInDir(filepath.Dir(s.path), s.path, plain); err != nil {
 		log.Printf("[usage] could not save %s: %v", s.path, err)
 	}
 }
@@ -94,6 +98,9 @@ func (s *Store) Add(keyID, model string, tokensIn, tokensOut int64, ok bool) {
 	k := bucketKey(keyID, model, day)
 	r := s.data[k]
 	if r == nil {
+		if len(s.data) >= maxUsageBuckets {
+			return
+		}
 		r = &UsageRec{}
 		s.data[k] = r
 	}
@@ -128,6 +135,55 @@ func (s *Store) DayTokens(keyID string) (in, out int64) {
 		}
 	}
 	return
+}
+
+// DailyStat summarizes all usage for one calendar day (YYYY-MM-DD).
+type DailyStat struct {
+	Day        string `json:"day"`
+	Requests   int64  `json:"requests"`
+	TokensIn   int64  `json:"tokens_in"`
+	TokensOut  int64  `json:"tokens_out"`
+	ModelsUsed int    `json:"models_used"`
+}
+
+// DailyStats aggregates the last N days (oldest first) directly from usage
+// buckets so the UI only needs one compact stats call.
+func (s *Store) DailyStats(days int) []DailyStat {
+	if days <= 0 {
+		days = 14
+	}
+	now := time.Now().UTC()
+	out := make([]DailyStat, days)
+	index := make(map[string]int, days)
+	models := make([]map[string]bool, days)
+	for i := 0; i < days; i++ {
+		day := now.AddDate(0, 0, -(days - 1 - i)).Format("2006-01-02")
+		out[i] = DailyStat{Day: day}
+		index[day] = i
+		models[i] = map[string]bool{}
+	}
+	s.mu.Lock()
+	for k, r := range s.data {
+		parts := strings.SplitN(k, "|", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		idx, ok := index[parts[2]]
+		if !ok {
+			continue
+		}
+		out[idx].Requests += r.Requests
+		out[idx].TokensIn += r.TokensIn
+		out[idx].TokensOut += r.TokensOut
+		if parts[1] != "" && r.Requests > 0 {
+			models[idx][parts[1]] = true
+		}
+	}
+	s.mu.Unlock()
+	for i := range out {
+		out[i].ModelsUsed = len(models[i])
+	}
+	return out
 }
 
 // Snapshot returns a deep copy of all records.

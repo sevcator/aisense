@@ -28,7 +28,7 @@ func TestComboFallsThroughToItsNextModel(t *testing.T) {
 	defer upstream.Close()
 
 	gateway, manager := newTestGateway(t, func(c *config.Config) {
-		c.Hitchance.RetryCycles = 1
+
 		c.Combos = []*config.ModelCombo{{Name: "favourite", Models: []string{"missing-model", "down-model", "live-model"}}}
 		c.Upstreams = []*config.Upstream{
 			{ID: "down", Enabled: true, Priority: 1, Type: "openai", BaseURL: downstream.URL, Models: []string{"down-model"}, AuthMode: "swap", APIKeys: []string{"k1"}},
@@ -50,6 +50,7 @@ func TestComboFallsThroughToItsNextModel(t *testing.T) {
 	// reported for the name the client asked for.
 	if err := manager.Update(func(c *config.Config) error {
 		c.Combos[0].Models = []string{"down-model"}
+		c.Routing.RequestStartTimeoutSeconds = 0
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -76,7 +77,7 @@ func TestComboChargesTheRateLimitOnce(t *testing.T) {
 	defer upstream.Close()
 
 	gateway, _ := newTestGateway(t, func(c *config.Config) {
-		c.Hitchance.RetryCycles = 1
+
 		c.APIKeys = []*config.APIKey{{ID: "key", Key: "gateway-key", Enabled: true, RPM: 2}}
 		c.Combos = []*config.ModelCombo{{Name: "favourite", Models: []string{"missing-model", "live-model"}}}
 		c.Upstreams = []*config.Upstream{{ID: "live", Enabled: true, Priority: 1, Type: "openai", BaseURL: upstream.URL, Models: []string{"live-model"}, AuthMode: "swap", APIKeys: []string{"k"}}}

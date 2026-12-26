@@ -43,7 +43,7 @@ func TestProtocolDiscoveryIgnoresHintAndFullEndpoint(t *testing.T) {
 	}))
 	defer api.Close()
 	up := &config.Upstream{ID: "up", Type: "openai", BaseURL: api.URL + "/v1/messages", APIKeys: []string{"secret"}}
-	res := discoverUpstreamModels(context.Background(), up, config.ModelDiscoveryCfg{}, nil)
+	res := discoverUpstreamModels(context.Background(), up, config.ModelDiscoveryCfg{})
 	if res.err != nil || !res.capabilities[protocol.Messages].Supported || strings.Join(res.models, ",") != "m" {
 		t.Fatalf("%+v", res)
 	}

@@ -81,3 +81,39 @@ func TestCombosSurviveSaveAndReload(t *testing.T) {
 		t.Fatalf("combos = %+v", reloaded.Get().Combos)
 	}
 }
+
+func TestComboDisabledModelsAndAutoRefreshValidation(t *testing.T) {
+	combos := NormalizeCombos([]*ModelCombo{
+		{
+			Name:             "team",
+			Models:           []string{"claude-opus-4.6", "gpt-5.6", "glm-5.3"},
+			DisabledModels:   []string{"GPT-5.6"},
+			AutoRefreshTier:  "AUTO-BEST",
+			AutoRefreshLimit: 10,
+		},
+		{
+			Name:            "auto-only",
+			AutoRefreshTier: "auto-cheap",
+		},
+	})
+	if err := ValidateCombos(combos); err != nil {
+		t.Fatalf("valid combos failed: %v", err)
+	}
+	cfg := &Config{Combos: combos}
+	if got := strings.Join(cfg.ComboModels("team"), ","); got != "claude-opus-4.6,glm-5.3" {
+		t.Fatalf("enabled models = %q, want claude-opus-4.6,glm-5.3", got)
+	}
+	if !combos[0].IsModelDisabled("gpt-5.6") || combos[0].IsModelDisabled("glm-5.3") {
+		t.Fatalf("IsModelDisabled mismatch: %+v", combos[0])
+	}
+	// Reject invalid auto_refresh_tier and reserved tier names as combo names.
+	for _, bad := range [][]*ModelCombo{
+		{{Name: "x", AutoRefreshTier: "shit", Models: []string{"m"}}},
+		{{Name: "auto-best", Models: []string{"m"}}},
+		{{Name: "auto-cheap", Models: []string{"m"}}},
+	} {
+		if err := ValidateCombos(NormalizeCombos(bad)); err == nil {
+			t.Fatalf("expected error for %+v", bad)
+		}
+	}
+}

@@ -155,7 +155,7 @@ func TestDiscoveryDeadlineCoversAllKeysAndSchemes(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	r := discoverUpstreamModels(ctx, &config.Upstream{BaseURL: api.URL, APIKeys: []string{"one", "two", "three"}}, config.ModelDiscoveryCfg{AutoFixProblems: true}, nil)
+	r := discoverUpstreamModels(ctx, &config.Upstream{BaseURL: api.URL, APIKeys: []string{"one", "two", "three"}}, config.ModelDiscoveryCfg{AutoFixProblems: true})
 	if r.err == nil || time.Since(start) > time.Second {
 		t.Fatal("endpoint budget multiplied across keys/schemes")
 	}

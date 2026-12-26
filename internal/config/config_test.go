@@ -113,41 +113,14 @@ func TestLoadMigratesRawModelsToCanonicalAliases(t *testing.T) {
 	}
 }
 
-func TestHitchanceDefaultsAndLegacyCycleMigration(t *testing.T) {
-	newPath := filepath.Join(t.TempDir(), "new.json")
-	newManager, err := Load(newPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := newManager.Get().Hitchance; got.RetryCycles != 0 || got.ResponseStartTimeoutSeconds != 20 {
-		t.Fatalf("new defaults = %#v", got)
-	}
-
-	legacyPath := filepath.Join(t.TempDir(), "legacy.json")
-	if err := os.WriteFile(legacyPath, []byte(`{"failover":{"mode":"stop_on_selected","default_fail_codes":[500]}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	legacyManager, err := Load(legacyPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := legacyManager.Get().Hitchance; got.RetryCycles != 0 || got.ResponseStartTimeoutSeconds != 20 {
-		t.Fatalf("legacy migration = %#v", got)
-	}
-	persisted, _ := ReadFile(legacyPath)
-	if !strings.Contains(string(persisted), `"retry_cycles": 0`) || !strings.Contains(string(persisted), `"response_start_timeout_seconds": 20`) {
-		t.Fatalf("migration not persisted: %s", persisted)
-	}
-}
-
-func TestHitchanceTTLDefaultsAndPersistence(t *testing.T) {
+func TestRoutingTTLDefaultsAndPersistence(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
 	mgr, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fo := mgr.Get().Hitchance
+	fo := mgr.Get().Routing
 	if fo.UpstreamCacheTTLHours != 24 {
 		t.Fatalf("expected UpstreamCacheTTLHours = 24, got %d", fo.UpstreamCacheTTLHours)
 	}
@@ -156,8 +129,8 @@ func TestHitchanceTTLDefaultsAndPersistence(t *testing.T) {
 	}
 
 	err = mgr.Update(func(c *Config) error {
-		c.Hitchance.UpstreamCacheTTLHours = 48
-		c.Hitchance.StickyUpstreamTTLHours = 12
+		c.Routing.UpstreamCacheTTLHours = 48
+		c.Routing.StickyUpstreamTTLHours = 12
 		return nil
 	})
 	if err != nil {
@@ -168,7 +141,7 @@ func TestHitchanceTTLDefaultsAndPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fo2 := reloaded.Get().Hitchance
+	fo2 := reloaded.Get().Routing
 	if fo2.UpstreamCacheTTLHours != 48 {
 		t.Fatalf("expected UpstreamCacheTTLHours = 48, got %d", fo2.UpstreamCacheTTLHours)
 	}

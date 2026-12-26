@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"aisense/internal/config"
 	"aisense/internal/modelalias"
@@ -33,10 +34,12 @@ type entry struct {
 	NeedsRevalidation bool
 	Global            failure
 	Models            map[string]failure
-	Hits              hitWindow             // every attempt through the endpoint
-	KeyHits           map[string]*hitWindow // by key fingerprint
-	hitIdentity       string                // endpoint/auth context the hits belong to
-	hitsSeeded        bool                  // saved hits are restored once per process
+	AuthIdentity      string
+
+	Strikes      map[string]int      // penalties in a row, by model family
+	Latency      map[string]*latency // useful startup time per exact upstream model
+	Performance  map[string]config.ModelPerformance
+	KeyResponses config.KeyResponseModels
 }
 
 type Manager struct {
@@ -76,18 +79,31 @@ func identity(up *config.Upstream) string {
 	if endpoint == "" {
 		endpoint = strings.ToLower(strings.TrimSpace(up.Type)) + "|" + strings.TrimSpace(up.BaseURL)
 	}
-	return up.ID + "|" + endpoint + "|" + up.HitchanceIdentity()
+	return up.ID + "|" + endpoint + "|" + up.RoutingIdentity()
 }
 
 func (m *Manager) ensure(up *config.Upstream) *entry {
 	key := identity(up)
 	e := m.entries[key]
 	if e == nil {
-		e = &entry{ID: up.ID, Identity: key, Models: map[string]failure{}}
+		e = &entry{ID: up.ID, Identity: key, AuthIdentity: up.RoutingIdentity(), Models: map[string]failure{}}
+		if h := up.Health; h != nil && h.Identity == up.RoutingIdentity() {
+			e.KeyResponses = config.PruneKeyResponses(up, h.KeyResponses, m.now())
+			for model, timing := range h.ModelPerformance {
+				if len(e.Performance) >= config.MaxModelTimings {
+					break
+				}
+				if config.ValidModelPerformance(timing, m.now()) {
+					if e.Performance == nil {
+						e.Performance = map[string]config.ModelPerformance{}
+					}
+					e.Performance[model] = timing
+				}
+			}
+		}
 		m.entries[key] = e
 	}
 	mergePersistedHealth(e, up)
-	seedHitWindows(e, up)
 	return e
 }
 
@@ -95,7 +111,7 @@ func (m *Manager) ensure(up *config.Upstream) *entry {
 // expired restrictions. Runtime observations newer than disk remain authoritative.
 func mergePersistedHealth(e *entry, up *config.Upstream) {
 	h := up.Health
-	if h == nil || h.Identity != up.HitchanceIdentity() {
+	if h == nil || h.Identity != up.RoutingIdentity() {
 		return
 	}
 	latest := e.LastSuccess
@@ -141,14 +157,17 @@ func rank(e *entry, family string, now time.Time) int {
 }
 
 type candidate struct {
-	up       *config.Upstream
-	health   int
-	wildcard bool
-	inFlight int
-	tie      int
+	up        *config.Upstream
+	health    int
+	latencyMs int
+	wildcard  bool
+	inFlight  int
+	tie       int
 }
 
-func wildcardOnly(up *config.Upstream, model string) bool {
+// WildcardOnly reports whether up reaches model only through a "*" entry, not
+// by listing it.
+func WildcardOnly(up *config.Upstream, model string) bool {
 	explicit := make([]string, 0, len(up.Models))
 	hasWildcard := false
 	for _, advertised := range up.Models {
@@ -164,8 +183,8 @@ func wildcardOnly(up *config.Upstream, model string) bool {
 	return len(modelalias.Candidates(explicit, up.ModelAliases, model, true)) == 0
 }
 
-// Order returns a fresh health/load-aware ordering. The cursor advances once
-// per call so concurrent equal candidates do not all begin at the same row.
+// Order compares current health, explicit priority, exact-model startup time,
+// and load. The cursor advances once per call to distribute equivalent routes.
 func (m *Manager) Order(ups []*config.Upstream, model string) []*config.Upstream {
 	if len(ups) < 2 {
 		return append([]*config.Upstream(nil), ups...)
@@ -187,14 +206,15 @@ func (m *Manager) Order(ups []*config.Upstream, model string) []*config.Upstream
 	}
 	items := make([]candidate, 0, len(ups))
 	for _, up := range ups {
-		e := m.entries[identity(up)]
+		e := m.ensure(up) // restore identity-scoped model/endpoint evidence on the first route
 		inFlight := 0
 		if e != nil {
 			inFlight = e.InFlight
 		}
 		items = append(items, candidate{
-			up: up, health: rank(e, family, now), wildcard: wildcardOnly(up, model),
-			inFlight: inFlight, tie: ties[up.ID],
+			up: up, health: rank(e, family, now),
+			latencyMs: latencyScore(e, model, now),
+			wildcard:  WildcardOnly(up, model), inFlight: inFlight, tie: ties[up.ID],
 		})
 	}
 	sort.SliceStable(items, func(i, j int) bool {
@@ -204,6 +224,9 @@ func (m *Manager) Order(ups []*config.Upstream, model string) []*config.Upstream
 		}
 		if a.up.Priority != b.up.Priority {
 			return a.up.Priority < b.up.Priority
+		}
+		if a.latencyMs != b.latencyMs {
+			return a.latencyMs < b.latencyMs
 		}
 		if a.wildcard != b.wildcard {
 			return !a.wildcard
@@ -252,6 +275,16 @@ func safeError(message string) string {
 	message = strings.Join(strings.Fields(message), " ")
 	if len(message) > 240 {
 		message = message[:240]
+		// A byte-offset cut can land inside a multi-byte rune (upstream error
+		// text is frequently non-ASCII); trim the broken trailing bytes back
+		// to the last complete rune instead of leaving invalid UTF-8.
+		for len(message) > 0 {
+			r, size := utf8.DecodeLastRuneInString(message)
+			if r != utf8.RuneError || size != 1 {
+				break
+			}
+			message = message[:len(message)-1]
+		}
 	}
 	return message
 }
@@ -261,13 +294,37 @@ func (m *Manager) MarkSuccess(up *config.Upstream, model string) {
 	defer m.mu.Unlock()
 	now := m.now()
 	e := m.ensure(up)
+	family := modelalias.FamilyKey(model)
 	e.LastSuccess = now
 	e.NeedsRevalidation = false
 	e.Global = failure{}
-	delete(e.Models, modelalias.FamilyKey(model))
+	delete(e.Models, family)
+	delete(e.Strikes, family)
 	if len(e.Models) == 0 {
 		e.LastError = ""
 	}
+}
+
+// MarkVerified records inference verified outside live routing, such as an
+// upstream test, at the time it was observed. A failure observed after it or
+// an active endpoint cooldown wins; model cooldowns are left to live traffic.
+// Nothing is persisted: a restart returns the upstream to its stored status.
+func (m *Manager) MarkVerified(up *config.Upstream, at time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	if up == nil || at.IsZero() || at.After(now) {
+		return false
+	}
+	e := m.ensure(up)
+	if e.LastFailure.After(at) || active(e.Global, now) {
+		return false
+	}
+	if at.After(e.LastSuccess) {
+		e.LastSuccess = at
+	}
+	e.NeedsRevalidation = false
+	return true
 }
 
 func (m *Manager) MarkFailure(up *config.Upstream, model string, scope Scope, duration time.Duration, message string) {
@@ -306,6 +363,44 @@ func status(e *entry, now time.Time) string {
 }
 
 func (m *Manager) Snapshot(ups []*config.Upstream) []Record {
+	// Identify which upstreams have active per-model failure maps under a brief
+	// lock, then run modelalias.Build outside the mutex so admin health polls
+	// never stall hot proxy routing paths.
+	needAllowed := make([]*config.Upstream, 0, len(ups))
+	m.mu.Lock()
+	for _, up := range ups {
+		key := identity(up)
+		e := m.entries[key]
+		if e != nil || up.Health != nil && up.Health.Identity == up.RoutingIdentity() {
+			e = m.ensure(up)
+		}
+		if e != nil && len(e.Models) > 0 {
+			needAllowed = append(needAllowed, up)
+		}
+	}
+	m.mu.Unlock()
+
+	type allowedCatalog struct {
+		wildcard bool
+		families map[string]bool
+	}
+	allowedByKey := make(map[string]allowedCatalog, len(needAllowed))
+	for _, up := range needAllowed {
+		allowed := map[string]bool{}
+		wildcard := false
+		catalog := modelalias.Build(up.Models, up.ModelAliases)
+		for _, model := range catalog.Models {
+			if model == "*" {
+				wildcard = true
+			}
+			allowed[modelalias.FamilyKey(model)] = true
+			for _, raw := range catalog.Aliases[model] {
+				allowed[modelalias.FamilyKey(raw)] = true
+			}
+		}
+		allowedByKey[identity(up)] = allowedCatalog{wildcard: wildcard, families: allowed}
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
@@ -315,7 +410,7 @@ func (m *Manager) Snapshot(ups []*config.Upstream) []Record {
 		key := identity(up)
 		live[key] = true
 		e := m.entries[key]
-		if e != nil || up.Health != nil && up.Health.Identity == up.HitchanceIdentity() {
+		if e != nil || up.Health != nil && up.Health.Identity == up.RoutingIdentity() {
 			e = m.ensure(up)
 		}
 		record := Record{ID: up.ID, Status: "ready", StatusReason: "Eligible; inference availability has not been verified."}
@@ -323,21 +418,20 @@ func (m *Manager) Snapshot(ups []*config.Upstream) []Record {
 			record.Status = "disabled"
 		} else if e != nil {
 			if len(e.Models) > 0 {
-				allowed := map[string]bool{}
-				wildcard := false
-				catalog := modelalias.Build(up.Models, up.ModelAliases)
-				for _, model := range catalog.Models {
-					if model == "*" {
-						wildcard = true
+				cat, hasCat := allowedByKey[key]
+				if !hasCat {
+					// Rare race: a model failure arrived between the two locks.
+					// Keep any active failure entries until the next snapshot.
+					for family, f := range e.Models {
+						if !active(f, now) {
+							delete(e.Models, family)
+						}
 					}
-					allowed[modelalias.FamilyKey(model)] = true
-					for _, raw := range catalog.Aliases[model] {
-						allowed[modelalias.FamilyKey(raw)] = true
-					}
-				}
-				for family, f := range e.Models {
-					if !active(f, now) || !wildcard && !allowed[family] {
-						delete(e.Models, family)
+				} else {
+					for family, f := range e.Models {
+						if !active(f, now) || !cat.wildcard && !cat.families[family] {
+							delete(e.Models, family)
+						}
 					}
 				}
 			}

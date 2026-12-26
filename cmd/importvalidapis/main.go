@@ -8,6 +8,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -70,6 +71,16 @@ func run(file, cfgPath string, dryRun bool) error {
 	out, err := json.MarshalIndent(&cfg, "", "  ")
 	if err != nil {
 		return err
+	}
+	// A live server rewrites this file on its own (admin edits, periodic
+	// discovery, performance snapshots) without ever re-reading it first, so
+	// an unconditional overwrite here could silently discard its changes, or
+	// the server could (within seconds) overwrite this tool's own write with
+	// its now-stale in-memory state. Refuse instead of racing blindly.
+	if current, err := config.ReadFile(cfgPath); err != nil {
+		return fmt.Errorf("re-check %s before writing: %w", cfgPath, err)
+	} else if !bytes.Equal(current, data) {
+		return fmt.Errorf("%s changed on disk since it was read (a live server may be managing it); re-run to pick up the new state", cfgPath)
 	}
 	if err := config.WriteFile(cfgPath, out); err != nil {
 		return err

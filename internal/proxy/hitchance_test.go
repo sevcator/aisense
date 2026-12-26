@@ -1,188 +1,219 @@
 package proxy
 
 import (
+	"context"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"aisense/internal/config"
-	"aisense/internal/hitchance"
-	"aisense/internal/routehealth"
-	"aisense/internal/store"
-	"time"
 )
 
-func hitchanceProxy(t *testing.T, url string, keys []string) *Proxy {
-	t.Helper()
-	dir := t.TempDir()
-	cfg, err := config.Load(filepath.Join(dir, "config.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = cfg.Update(func(c *config.Config) error {
-		c.Hitchance.RetryCycles = 1
-		c.APIKeys = []*config.APIKey{{ID: "client", Key: "gateway-test-key", Enabled: true}}
-		c.Upstreams = []*config.Upstream{{ID: "up", BaseURL: url, Enabled: true, AuthMode: "swap", Models: []string{"model"}, APIKeys: keys}}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	st, err := store.New(filepath.Join(dir, "usage.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(st.Close)
-	return New(cfg, st)
-}
-func hitchanceRequest(p *Proxy) *httptest.ResponseRecorder {
-	r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"model","messages":[]}`))
-	r.Header.Set("Authorization", "Bearer gateway-test-key")
-	w := httptest.NewRecorder()
-	p.ServeOpenAI(w, r)
-	return w
-}
-func TestHitchanceInvalidKeyRemovedWithoutProtocolProbes(t *testing.T) {
-	var calls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		if r.Header.Get("Authorization") == "Bearer bad" {
-			w.WriteHeader(401)
-			w.Write([]byte(`{"error":{"message":"Your key is invalid"}}`))
-			return
-		}
-		w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+func TestHitchanceQueueChoosesKeysAcrossEndpoints(t *testing.T) {
+	var used atomic.Value
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		used.Store(r.Header.Get("Authorization"))
+		io.WriteString(w, parallelReply)
 	}))
-	defer server.Close()
-	p := hitchanceProxy(t, server.URL, []string{"bad", "good"})
-	if w := hitchanceRequest(p); w.Code != 200 {
-		t.Fatalf("HTTP %d", w.Code)
+	defer api.Close()
+	a := &config.Upstream{ID: "first", Enabled: true, BaseURL: api.URL + "/a", AuthMode: "swap", APIKeys: []string{"a-slow", "a-fast"}, Models: []string{"glm-5.3"}, Priority: 1}
+	b := &config.Upstream{ID: "second", Enabled: true, BaseURL: api.URL + "/b", AuthMode: "swap", APIKeys: []string{"b-fastest"}, Models: []string{"glm-5.3"}, Priority: 2}
+	p := protocolGateway(t, a, b)
+	for _, entry := range []struct {
+		up    *config.Upstream
+		key   string
+		delay time.Duration
+	}{{a, "a-slow", 22 * time.Second}, {a, "a-fast", 8 * time.Second}, {b, "b-fastest", 3 * time.Second}} {
+		p.Health.RecordKeyResponse(entry.up, "glm-5.3", config.KeyFingerprint(entry.key), time.Now().Add(-time.Minute), entry.delay)
 	}
-	if len(p.Cfg.Get().Upstreams[0].APIKeys) != 1 {
-		t.Fatal("invalid key retained")
-	}
-	if calls.Load() != 2 {
-		t.Fatalf("unexpected protocol probes: %d", calls.Load())
+	w := exactRequest(p, "openai", parallelBody)
+	if w.Code != 200 || used.Load() != "Bearer b-fastest" {
+		t.Fatalf("global key hitchance was ignored: status=%d key=%v", w.Code, used.Load())
 	}
 }
 
-func TestHitchanceLastInvalidKeyRemovesUpstream(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func TestHitchanceEquivalentRawAliasesUseSelectedKeyTiming(t *testing.T) {
+	const slow, fast = "first/glm-5.3", "second/glm-5.3"
+	var sent atomic.Value
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sent.Store(modelOf(r))
+		io.WriteString(w, parallelReply)
+	}))
+	defer api.Close()
+	up := &config.Upstream{ID: "up", Enabled: true, BaseURL: api.URL, AuthMode: "swap", APIKeys: []string{"a", "b"}, Models: []string{"glm-5.3"}, ModelAliases: map[string][]string{"glm-5.3": {slow, fast}}}
+	p := protocolGateway(t, up)
+	p.Health.RecordLatency(up, slow, time.Millisecond)
+	p.Health.RecordLatency(up, fast, time.Second)
+	p.Health.RecordKeyResponse(up, slow, config.KeyFingerprint("a"), time.Now().Add(-time.Minute), 20*time.Second)
+	p.Health.RecordKeyResponse(up, fast, config.KeyFingerprint("a"), time.Now().Add(-time.Minute), 2*time.Second)
+	if w := exactRequest(p, "openai", parallelBody); w.Code != 200 || sent.Load() != fast {
+		t.Fatal("endpoint latency overrode the selected key's raw-model measurements", w.Code, sent.Load())
+	}
+}
+
+func TestHitchanceRejectedModelCannotTrainPositiveTiming(t *testing.T) {
+	wrong := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = w.Write([]byte(`{"error":{"message":"invalid key"}}`))
+		io.WriteString(w, `{"model":"other-model","choices":[{"message":{"role":"assistant","content":"OK"}}]}`)
 	}))
-	defer server.Close()
-	p := hitchanceProxy(t, server.URL, []string{"bad"})
-	hitchanceRequest(p)
-	if len(p.Cfg.Get().Upstreams) != 0 {
-		t.Fatalf("invalid final credential retained: %+v", p.Cfg.Get().Upstreams)
-	}
-}
-func TestHitchanceCoolingNeverBypassedAndExactRouteRecovery(t *testing.T) {
-	p := hitchanceProxy(t, "https://one.invalid", []string{"key"})
-	up := p.Cfg.Get().Upstreams[0]
-	d := hitchance.Decision{RuleID: "model", Category: "model", Action: "demote", Scope: "model", Cooldown: time.Minute}
-	if err := p.Cfg.ObserveHitchance(up, "key", "model", d); err != nil {
-		t.Fatal(err)
-	}
-	up = p.Cfg.Get().Upstreams[0]
-	if len(p.upstreamKeyOrder(up, "model", false)) != 0 {
-		t.Fatal("cooled key/model remains eligible")
-	}
-	if len(p.upstreamKeyOrder(up, "other", false)) != 1 {
-		t.Fatal("model failure spilled onto other model")
-	}
-	p.Cfg.Update(func(c *config.Config) error {
-		s := c.Upstreams[0].HitchanceState[config.HitchanceTarget("model", "key", "model")]
-		s.Until = time.Now().Add(-time.Second)
-		c.Upstreams[0].HitchanceState[config.HitchanceTarget("model", "key", "model")] = s
-		return nil
-	})
-	if len(p.upstreamKeyOrder(p.Cfg.Get().Upstreams[0], "model", false)) != 1 {
-		t.Fatal("cooldown never recovers")
-	}
-}
-func TestHitchanceStickyCannotOverrideHealth(t *testing.T) {
-	p := hitchanceProxy(t, "https://one.invalid", []string{"key"})
-	p.Cfg.Update(func(c *config.Config) error {
-		c.Upstreams = append(c.Upstreams, &config.Upstream{ID: "other", BaseURL: "https://two.invalid", Models: []string{"model"}, Enabled: true, AuthMode: "none"})
-		return nil
-	})
-	up := p.Cfg.Get().Upstreams[0]
-	p.setCachedUpstream("openai", "model", up, "")
-	p.Health.MarkFailure(up, "model", routehealth.Global, time.Minute, "unavailable")
-	got := p.candidates("openai", "model", true, nil)
-	if len(got) != 2 || got[0].ID != "other" {
-		t.Fatal("sticky moved unhealthy endpoint first")
-	}
-}
-func TestHitchanceAllQuotaKeysSkipRepeatedRequests(t *testing.T) {
-	var calls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		w.WriteHeader(402)
-		w.Write([]byte("not enough credits"))
-	}))
-	defer server.Close()
-	p := hitchanceProxy(t, server.URL, []string{"a", "b"})
-	hitchanceRequest(p)
-	first := calls.Load()
-	hitchanceRequest(p)
-	if first != 2 || calls.Load() != first {
-		t.Fatalf("quota retry storm: %d then %d", first, calls.Load())
-	}
-	if !p.Cfg.Get().Upstreams[0].Enabled || len(p.Cfg.Get().Upstreams[0].APIKeys) != 2 {
-		t.Fatal("quota keys/endpoint removed")
-	}
-}
-func TestHitchanceQuotaFailsOverWithoutLegacy402Filter(t *testing.T) {
-	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(402)
-		w.Write([]byte("not enough credits"))
-	}))
-	defer bad.Close()
-	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
-	}))
+	defer wrong.Close()
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, parallelReply) }))
 	defer good.Close()
-	p := hitchanceProxy(t, bad.URL, []string{"empty"})
-	p.Cfg.Update(func(c *config.Config) error {
-		c.Upstreams = append(c.Upstreams, &config.Upstream{ID: "z", BaseURL: good.URL, Models: []string{"model"}, Enabled: true, AuthMode: "none", Priority: 10})
-		return nil
-	})
-	if w := hitchanceRequest(p); w.Code != 200 {
-		t.Fatalf("billing did not fail over: %d", w.Code)
+	a := &config.Upstream{ID: "wrong", Enabled: true, BaseURL: wrong.URL, AuthMode: "none", Models: []string{"glm-5.3"}, Priority: 1}
+	b := &config.Upstream{ID: "good", Enabled: true, BaseURL: good.URL, AuthMode: "none", Models: []string{"glm-5.3"}, Priority: 2}
+	p := protocolGateway(t, a, b)
+	enableParallelSearch(t, p)
+	if w := exactRequest(p, "openai", parallelBody); w.Code != 200 || strings.Contains(w.Body.String(), "other-model") {
+		t.Fatal("substituted model won the search", w.Code)
+	}
+	if score := p.Health.KeyHitchance(a, "glm-5.3", config.KeyFingerprint("")); score.Percent == nil || *score.Percent != 0 || score.Samples != 0 {
+		t.Fatal("rejected model trained a successful first-output sample", score)
 	}
 }
-func TestHitchanceQuotaRotatesRetainsAndDemotes(t *testing.T) {
-	var depleted atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if r.Header.Get("Authorization") == "Bearer depleted" {
-			depleted.Add(1)
-			w.WriteHeader(402)
-			w.Write([]byte(`{"error":{"message":"not enough credits"}}`))
+
+func TestHitchancePendingQueueReordersAfterConcurrentFailure(t *testing.T) {
+	a := &config.Upstream{ID: "a", Enabled: true, BaseURL: "https://a.invalid", AuthMode: "none", Models: []string{"glm-5.3"}}
+	b := &config.Upstream{ID: "b", Enabled: true, BaseURL: "https://b.invalid", AuthMode: "none", Models: []string{"glm-5.3"}}
+	p := protocolGateway(t, a, b)
+	fp := config.KeyFingerprint("")
+	p.Health.RecordKeyResponse(a, "glm-5.3", fp, time.Now().Add(-time.Minute), 2*time.Second)
+	p.Health.RecordKeyResponse(b, "glm-5.3", fp, time.Now().Add(-time.Minute), 12*time.Second)
+	visits := p.providerVisits("openai", "glm-5.3", p.Cfg.Get().Upstreams, nil, &attemptSummary{})
+	jobs := []parallelJob{{visit: visits[0]}, {visit: visits[1]}}
+	p.Health.RecordKeyResponse(a, "glm-5.3", fp, time.Now().Add(-time.Second), 0)
+	if index := p.pendingKeyJob(jobs, 0, map[string]bool{}, 0); index != 1 {
+		t.Fatal("pending queue retained a newly failed key ahead of a working endpoint", index)
+	}
+}
+
+func TestHitchanceResponseProbesMeasureFirstOutputAndRecoverFailures(t *testing.T) {
+	var fail atomic.Bool
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fail.Load() {
+			w.WriteHeader(503)
+			io.WriteString(w, `{"error":{"message":"unavailable"}}`)
 			return
 		}
-		w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"model\":\"glm-5.3\",\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n")
+		w.(http.Flusher).Flush()
+		time.Sleep(60 * time.Millisecond)
+		io.WriteString(w, "data: {\"model\":\"glm-5.3\",\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n")
+		w.(http.Flusher).Flush()
+		time.Sleep(250 * time.Millisecond)
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 	}))
-	defer server.Close()
-	p := hitchanceProxy(t, server.URL, []string{"depleted", "good"})
-	for i := 0; i < 2; i++ {
-		if w := hitchanceRequest(p); w.Code != 200 {
-			t.Fatalf("quota key blocked good key: HTTP %d", w.Code)
+	defer api.Close()
+	up := &config.Upstream{ID: "up", Enabled: true, BaseURL: api.URL, AuthMode: "swap", APIKeys: []string{"probe"}, Models: []string{"glm-5.3"}}
+	p := protocolGateway(t, up)
+	for i, failed := range []bool{false, true, false} {
+		fail.Store(failed)
+		resp, err := p.TestRequest(context.Background(), up, "probe", "chat/completions", []byte(parallelBody))
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		score := p.Health.KeyHitchance(up, "glm-5.3", config.KeyFingerprint("probe"))
+		if score.Percent == nil || failed && *score.Percent != 0 || !failed && *score.Percent != 100 {
+			t.Fatal("probe did not update failure/recovery state", i, score)
+		}
+		if !failed && (score.AverageMS == nil || *score.AverageMS < 40 || *score.AverageMS > 220) {
+			t.Fatal("probe counted headers or full stream duration instead of thinking", score)
 		}
 	}
-	up := p.Cfg.Get().Upstreams[0]
-	if len(up.APIKeys) != 2 || up.APIKeys[1] != "depleted" {
-		t.Fatal("quota key must be retained at bottom of pool")
+}
+
+func BenchmarkHitchanceQueueLargeKeyPool(b *testing.B) {
+	p, manager := newBenchGateway(b, func(c *config.Config) {
+		for i := 0; i < 20; i++ {
+			up := &config.Upstream{ID: fmt.Sprint(i), Enabled: true, BaseURL: fmt.Sprintf("https://fixture-%d.invalid", i), AuthMode: "swap", Models: []string{"glm-5.3"}}
+			for k := 0; k < 32; k++ {
+				up.APIKeys = append(up.APIKeys, fmt.Sprint(k))
+			}
+			c.Upstreams = append(c.Upstreams, up)
+		}
+	})
+	for _, up := range manager.Get().Upstreams {
+		for _, key := range up.APIKeys {
+			p.Health.RecordKeyResponse(up, "glm-5.3", config.KeyFingerprint(key), time.Now().Add(-time.Minute), 12*time.Second)
+		}
 	}
-	if depleted.Load() != 1 {
-		t.Fatalf("cooling key retried %d times", depleted.Load())
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		visits := p.providerVisits("openai", "glm-5.3", manager.Get().Upstreams, nil, &attemptSummary{})
+		if len(visits) != 640 {
+			b.Fatal("queue dropped configured keys", len(visits))
+		}
+	}
+}
+
+func TestKeySwitchResetsResponseTimerAndStartupBudget(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		time.Sleep(650 * time.Millisecond)
+		if r.Header.Get("Authorization") == "Bearer first" {
+			w.WriteHeader(500)
+			io.WriteString(w, `{"error":{"message":"no available channel"}}`)
+			return
+		}
+		io.WriteString(w, parallelReply)
+	}))
+	defer api.Close()
+	up := &config.Upstream{ID: "up", Enabled: true, BaseURL: api.URL, AuthMode: "swap", APIKeys: []string{"first", "second"}, Models: []string{"glm-5.3"}}
+	p := protocolGateway(t, up)
+	if err := p.Cfg.Update(func(c *config.Config) error {
+		c.Routing.ParallelUpstreams = 1
+		c.Routing.ResponseStartTimeoutSeconds = 1
+		c.Routing.RequestStartTimeoutSeconds = 4
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w := exactRequest(p, "openai", parallelBody)
+	if w.Code != 200 {
+		t.Fatalf("second key inherited the first key's startup deadline: %d", w.Code)
+	}
+	s := p.Health.KeyHitchance(up, "glm-5.3", config.KeyFingerprint("second"))
+	if s.AverageMS == nil || *s.AverageMS < 600 || *s.AverageMS > 1100 {
+		t.Fatalf("second key inherited the first key's elapsed time: %+v", s)
+	}
+	bad := p.Health.KeyHitchance(up, "glm-5.3", config.KeyFingerprint("first"))
+	if bad.Percent == nil || *bad.Percent != 0 {
+		t.Fatal("failed key did not move to zero")
+	}
+	queue := p.providerVisits("openai", "glm-5.3", p.Cfg.Get().Upstreams, nil, &attemptSummary{})
+	if len(queue) != 2 || queue[0].key != "second" {
+		t.Fatal("failed key did not move below the working key")
+	}
+}
+
+func TestKeyHitchanceDoesNotTreatErrorEnvelopeAsOutput(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"error":{"message":"upstream unavailable"}}`)
+	}))
+	defer api.Close()
+	up := &config.Upstream{ID: "up", Enabled: true, BaseURL: api.URL, AuthMode: "none", Models: []string{"glm-5.3"}}
+	p := protocolGateway(t, up)
+	if err := p.Cfg.Update(func(c *config.Config) error { c.Routing.RequestStartTimeoutSeconds = 0; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	w := exactRequest(p, "openai", parallelBody)
+	if w.Code == 200 {
+		t.Fatal("an error was delivered as a successful model response")
+	}
+	s := p.Health.KeyHitchance(up, "glm-5.3", config.KeyFingerprint(""))
+	if s.Percent == nil || *s.Percent != 0 || s.AliveKeys != 0 {
+		t.Fatal("error JSON invented an alive key")
+	}
+	if strings.Contains(w.Body.String(), "Bearer") {
+		t.Fatal("credential leaked")
 	}
 }

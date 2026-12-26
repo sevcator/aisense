@@ -39,6 +39,7 @@ func TestAutoDiscoveryEnabledRoutesOnly(t *testing.T) {
 	defer api.Close()
 	if err := cfg.Update(func(c *config.Config) error {
 		c.AutoModelsDiscovery = true
+		c.ModelDiscovery.Enabled = false // explicitly exercise the legacy auto-route-only mode
 		c.Upstreams = []*config.Upstream{
 			{ID: "on", Type: "openai", BaseURL: api.URL + "/v1", Enabled: true, Models: []string{"kept-ordinary"}},
 			{ID: "off", Type: "openai", BaseURL: api.URL + "/disabled/v1", Enabled: false},

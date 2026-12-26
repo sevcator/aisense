@@ -9,7 +9,9 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -17,7 +19,6 @@ import (
 
 	"aisense/internal/autodiscovery"
 	"aisense/internal/config"
-	"aisense/internal/debuglog"
 	"aisense/internal/modelalias"
 	"aisense/internal/protocol"
 )
@@ -34,7 +35,10 @@ type modelRefreshResult struct {
 	err            error
 	selectedBase   string
 	protocolChange string
+	pathChange     string
 	keyCount       int
+	reachable      bool // a models request got an HTTP response
+	notFound       bool // ... and it was 404, 405 or 410
 }
 
 type modelsRefreshSummary struct {
@@ -100,8 +104,13 @@ func (s *Server) StartModelDiscovery(ctx context.Context) {
 	}
 	wake := s.discoveryWake
 	s.discoveryMu.Unlock()
+	initial := s.Cfg.Get()
+	if initial.ModelDiscovery.Enabled || initial.AutoModelsDiscovery {
+		s.queueModelDiscovery(nil)
+	}
+	s.queueUndiscoveredUpstreams()
 	go func() {
-		timer := time.NewTimer(0)
+		timer := time.NewTimer(modelDiscoveryInterval(initial.ModelDiscovery))
 		defer timer.Stop()
 		scan := time.NewTicker(30 * time.Second)
 		defer scan.Stop()
@@ -130,7 +139,7 @@ func (s *Server) StartModelDiscovery(ctx context.Context) {
 				s.discoveryAll, s.discoveryPending = false, nil
 				s.discoveryMu.Unlock()
 				// Do not let an auto-routes-only sweep swallow full catalog imports.
-				if all && len(ids) > 0 {
+				if all && len(ids) > 0 && s.Cfg.Get().AutoModelsDiscovery && !s.Cfg.Get().ModelDiscovery.Enabled {
 					s.queueModelDiscovery(nil)
 					all = false
 				}
@@ -163,8 +172,9 @@ func modelDiscoveryInterval(cfg config.ModelDiscoveryCfg) time.Duration {
 // failed record a timestamp too, so the scan never retries them on its own.
 func (s *Server) queueUndiscoveredUpstreams() {
 	var ids []string
-	for _, up := range s.Cfg.Get().Upstreams {
-		if up != nil && up.Enabled && up.ModelsRefreshedAt.IsZero() {
+	cfg := s.Cfg.Get()
+	for _, up := range cfg.Upstreams {
+		if up != nil && up.Enabled && (up.ModelsRefreshedAt.IsZero() || cfg.ModelDiscovery.Enabled && up.ModelsRefreshError != "" && time.Since(up.ModelsRefreshedAt) >= 5*time.Minute) {
 			ids = append(ids, up.ID)
 		}
 	}
@@ -271,7 +281,18 @@ func (s *Server) refreshUpstreamModels(ctx context.Context, ids []string) (model
 		groups[identity] = append(groups[identity], up)
 	}
 	jobs := make(chan []*config.Upstream, len(groups))
+	ordered := make([][]*config.Upstream, 0, len(groups))
 	for _, group := range groups {
+		ordered = append(ordered, group)
+	}
+	sort.SliceStable(ordered, func(i, j int) bool {
+		a, b := ordered[i][0], ordered[j][0]
+		if a.ModelsRefreshedAt.Equal(b.ModelsRefreshedAt) {
+			return a.ID < b.ID
+		}
+		return a.ModelsRefreshedAt.Before(b.ModelsRefreshedAt)
+	})
+	for _, group := range ordered {
 		jobs <- group
 	}
 	close(jobs)
@@ -279,9 +300,10 @@ func (s *Server) refreshUpstreamModels(ctx context.Context, ids []string) (model
 		up  *config.Upstream
 		res modelRefreshResult
 	}
-	done := make(chan []completed, 8)
+	parallelism := min(cfg.ModelDiscovery.Workers(), len(groups))
+	done := make(chan []completed, parallelism)
 	var workers sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	for i := 0; i < parallelism; i++ {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
@@ -295,7 +317,7 @@ func (s *Server) refreshUpstreamModels(ctx context.Context, ids []string) (model
 					if autoOnly {
 						md.AutoFixProblems = false
 					}
-					res := discoverUpstreamModels(ctx, up, md, s.Debug)
+					res := s.discoverUpstreamModels(ctx, up, md)
 					if autoOnly && res.validEmpty {
 						res.err = nil
 					}
@@ -348,7 +370,7 @@ func (s *Server) refreshUpstreamModels(ctx context.Context, ids []string) (model
 					"capabilities": res.capabilities,
 					"id":           up.ID, "base_url": up.BaseURL, "selected_base_url": res.selectedBase,
 					"selected_protocol": strings.ToLower(strings.SplitN(res.selectedBase, ":", 2)[0]),
-					"protocol_change":   res.protocolChange, "key_count": res.keyCount,
+					"protocol_change":   res.protocolChange, "path_change": res.pathChange, "key_count": res.keyCount,
 				}
 				if res.err != nil {
 					detail["error"] = res.err.Error()
@@ -373,6 +395,48 @@ func (s *Server) refreshUpstreamModels(ctx context.Context, ids []string) (model
 	}
 }
 
+// upstreamRoutesByWildcard reports whether the upstream advertises the "*"
+// route, which forwards any requested model without a discovered catalog.
+func upstreamRoutesByWildcard(up *config.Upstream) bool {
+	for _, m := range up.Models {
+		if strings.TrimSpace(m) == "*" {
+			return true
+		}
+	}
+	return false
+}
+
+// transientCatalogError reports a discovery failure that clears by itself:
+// a rate/quota limit, a gateway outage, or a timeout/transport breakdown.
+func transientCatalogError(msg string) bool {
+	for _, token := range []string{
+		"HTTP 402", "HTTP 408", "HTTP 409", "HTTP 425", "HTTP 429",
+		"HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504",
+		"HTTP 520", "HTTP 521", "HTTP 522", "HTTP 523", "HTTP 524", "HTTP 529", "HTTP 530",
+		"transport failure", "deadline exceeded", "cancelled", "timeout",
+	} {
+		if strings.Contains(msg, token) {
+			return true
+		}
+	}
+	return false
+}
+
+// catalogRefreshError is the discovery failure worth surfacing. A wildcard
+// upstream routes without a catalog, so a failed refresh is not a problem for
+// it. A transient failure that still leaves a catalog in place is a deferral.
+// Only a persistent failure on an upstream that needs a catalog is recorded.
+func catalogRefreshError(up *config.Upstream, err error) string {
+	if err == nil || upstreamRoutesByWildcard(up) {
+		return ""
+	}
+	msg := err.Error()
+	if len(up.Models) > 0 && transientCatalogError(msg) {
+		return ""
+	}
+	return msg
+}
+
 func (s *Server) commitModelResults(cfg *config.Config, autoOnly bool, results map[string]modelRefreshResult) (int, error) {
 	originals := map[string]*config.Upstream{}
 	for _, up := range cfg.Upstreams {
@@ -392,7 +456,7 @@ func (s *Server) commitModelResults(cfg *config.Config, autoOnly bool, results m
 		staleGroups := map[string]bool{}
 		if cfg.ModelDiscovery.AutoFixProblems && !autoOnly {
 			for id := range results {
-				if !reflect.DeepEqual(originals[id], live[id]) && originals[id] != nil {
+				if !sameDiscoveryInput(originals[id], live[id]) && originals[id] != nil {
 					staleGroups[config.ProtocolEndpointIdentity(originals[id])] = true
 				}
 			}
@@ -408,13 +472,13 @@ func (s *Server) commitModelResults(cfg *config.Config, autoOnly bool, results m
 		// their protocol group is selected below.
 		for id, res := range results {
 			if up := byID[id]; up != nil {
-				if !up.Enabled || !reflect.DeepEqual(originals[id], live[id]) || staleGroups[config.ProtocolEndpointIdentity(up)] || !reflect.DeepEqual(cfg.ModelDiscovery, c.ModelDiscovery) || cfg.AutoModelsDiscovery != c.AutoModelsDiscovery {
+				if !up.Enabled || !sameDiscoveryInput(originals[id], live[id]) || staleGroups[config.ProtocolEndpointIdentity(up)] || !reflect.DeepEqual(cfg.ModelDiscovery, c.ModelDiscovery) || cfg.AutoModelsDiscovery != c.AutoModelsDiscovery {
 					delete(results, id)
 					continue
 				}
 				up.ModelsRefreshedAt = now
 				if res.err != nil {
-					up.ModelsRefreshError = res.err.Error()
+					up.ModelsRefreshError = catalogRefreshError(up, res.err)
 				}
 			}
 		}
@@ -429,6 +493,7 @@ func (s *Server) commitModelResults(cfg *config.Config, autoOnly bool, results m
 				groups[identity] = append(groups[identity], id)
 			}
 		}
+		rerooted := map[string]bool{} // rows moved to a corrected API root in this commit
 		for identity, ids := range groups {
 			if identity == "" {
 				continue
@@ -472,7 +537,7 @@ func (s *Server) commitModelResults(cfg *config.Config, autoOnly bool, results m
 			mergeSafe := true
 			for _, twin := range c.Upstreams {
 				if twin != nil && config.ProtocolEndpointIdentity(twin) == config.ProtocolEndpointIdentity(winner) {
-					if _, ok := results[twin.ID]; !ok || !reflect.DeepEqual(originals[twin.ID], live[twin.ID]) {
+					if _, ok := results[twin.ID]; !ok || !reflect.DeepEqual(originals[twin.ID], live[twin.ID]) || rerooted[twin.ID] {
 						mergeSafe = false
 					}
 				}
@@ -494,7 +559,13 @@ func (s *Server) commitModelResults(cfg *config.Config, autoOnly bool, results m
 			winner.ModelsRefreshError = ""
 			winner.ModelsRefreshedAt = now
 			updated++
-			if c.ModelDiscovery.AutoFixProblems && !autoOnly && mergeSafe {
+			if winnerRes.pathChange != "" {
+				rerooted[winner.ID] = true
+				log.Printf("[discovery] %s: API root changed %s", winner.ID, strings.ReplaceAll(winnerRes.pathChange, "→", "->"))
+			}
+			// A corrected API root can equal another upstream's endpoint; those
+			// stay separate rows instead of being folded in like protocol twins.
+			if c.ModelDiscovery.AutoFixProblems && !autoOnly && mergeSafe && winnerRes.pathChange == "" {
 				c.Upstreams, _, _ = config.MergeProtocolWinner(c.Upstreams, winner)
 				byID = map[string]*config.Upstream{}
 				for _, up := range c.Upstreams {
@@ -542,51 +613,147 @@ func autoOnlyResult(up *config.Upstream, res modelRefreshResult, names []string)
 	return res
 }
 
-func dbgEvent(dbg *debuglog.Logger, event string, fields map[string]any) {
-	if dbg == nil {
-		return
-	}
-	dbg.Event("admin", event, fields)
-}
-
-func discoverUpstreamModels(ctx context.Context, up *config.Upstream, md config.ModelDiscoveryCfg, dbg *debuglog.Logger) modelRefreshResult {
+func discoverUpstreamModels(ctx context.Context, up *config.Upstream, md config.ModelDiscoveryCfg) modelRefreshResult {
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	if up.UseProxy || up.AuthMode == "oauth" || up.AuthMode == "passthrough" {
 		return modelRefreshResult{err: errors.New("catalog discovery requires runtime proxy or delegated credentials; existing catalog retained")}
 	}
 	base := config.NormalizeBaseURL(up.BaseURL)
-	primary := discoverModelsAtBase(ctx, up, base, md, dbg)
+	primary := discoverModelsAtBase(ctx, up, base, md)
 	primary.selectedBase = base
 	if !md.AutoFixProblems {
-		return primary
-	}
-	opposite := config.OppositeProtocolBase(base)
-	if opposite == "" {
 		return primary
 	}
 	// A working HTTPS endpoint is already the preferred outcome. A working
 	// HTTP endpoint still probes HTTPS so both-working endpoints converge to
 	// HTTPS; a failed primary always probes its opposite.
-	if primary.err == nil && strings.HasPrefix(strings.ToLower(base), "https://") {
-		return primary
+	if opposite := config.OppositeProtocolBase(base); opposite != "" && !(primary.err == nil && strings.HasPrefix(strings.ToLower(base), "https://")) {
+		alternate := discoverModelsAtBase(ctx, up, opposite, md)
+		alternate.selectedBase = opposite
+		if alternate.err == nil && (primary.err != nil || strings.HasPrefix(strings.ToLower(opposite), "https://")) {
+			alternate.protocolChange = strings.ToUpper(strings.SplitN(base, ":", 2)[0]) + " → " + strings.ToUpper(strings.SplitN(opposite, ":", 2)[0])
+			return alternate
+		}
 	}
-	alternate := discoverModelsAtBase(ctx, up, opposite, md, dbg)
-	alternate.selectedBase = opposite
-	if alternate.err == nil && (primary.err != nil || strings.HasPrefix(strings.ToLower(opposite), "https://")) {
-		alternate.protocolChange = strings.ToUpper(strings.SplitN(base, ":", 2)[0]) + " → " + strings.ToUpper(strings.SplitN(opposite, ":", 2)[0])
-		return alternate
+	if primary.err != nil {
+		// Each alternate root gets its own budget; only reachable hosts try them.
+		return discoverAtAlternateRoots(parent, up, base, primary, md)
 	}
 	return primary
 }
 
-func discoverModelsAtBase(ctx context.Context, up *config.Upstream, base string, md config.ModelDiscoveryCfg, dbg *debuglog.Logger) modelRefreshResult {
+// knownAPIRoots are OpenAI-compatible roots that differ from the path people
+// usually copy: a provider's native API or its marketing domain.
+var knownAPIRoots = map[string]string{
+	"generativelanguage.googleapis.com": "/v1beta/openai",
+	"api.commandcode.ai":                "/provider/v1",
+	"openrouter.ai":                     "/api/v1",
+}
+
+var apiVersionSegment = regexp.MustCompile(`^v\d+([a-z]+\d*)?$`)
+
+// apiRootPath strips trailing slashes and a full endpoint suffix, as
+// protocol.Endpoint does when it builds request URLs.
+func apiRootPath(p string) string {
+	p = strings.TrimRight(p, "/")
+	for _, suffix := range []string{"/chat/completions", "/messages", "/responses", "/embeddings", "/models"} {
+		if strings.HasSuffix(strings.ToLower(p), suffix) {
+			return p[:len(p)-len(suffix)]
+		}
+	}
+	return p
+}
+
+// alternateAPIRoots lists other roots of the same host worth one catalog
+// try: the provider's known OpenAI-compatible root, and, when the configured
+// path was not found, that path with /v1 added, a retired API version
+// replaced by v1, or an Anthropic-only suffix replaced by /v1.
+func alternateAPIRoots(base string, notFound bool) []string {
+	u, err := url.Parse(base)
+	if err != nil || u.Host == "" {
+		return nil
+	}
+	current := apiRootPath(u.Path)
+	var paths []string
+	if root, ok := knownAPIRoots[strings.ToLower(u.Hostname())]; ok {
+		paths = append(paths, root)
+	}
+	if notFound && current != "" {
+		lower := strings.ToLower(current)
+		last := lower[strings.LastIndex(lower, "/")+1:]
+		switch {
+		case strings.HasSuffix(lower, "/anthropic"):
+			paths = append(paths, current[:len(current)-len("/anthropic")]+"/v1")
+		case strings.HasSuffix(lower, "/anthropic/v1"):
+			paths = append(paths, current[:len(current)-len("/anthropic/v1")]+"/v1")
+		case apiVersionSegment.MatchString(last):
+			if last != "v1" {
+				paths = append(paths, current[:len(current)-len(last)]+"v1")
+			}
+		default:
+			paths = append(paths, current+"/v1")
+		}
+	}
+	// A bare origin already sends its requests to /v1.
+	seen := map[string]bool{strings.ToLower(current): true}
+	if current == "" {
+		seen["/v1"] = true
+	}
+	var out []string
+	for _, p := range paths {
+		if seen[strings.ToLower(p)] {
+			continue
+		}
+		seen[strings.ToLower(p)] = true
+		alt := *u
+		alt.Path, alt.RawPath = p, ""
+		out = append(out, alt.String())
+	}
+	return out
+}
+
+// discoverAtAlternateRoots handles a reachable host whose configured path
+// listed no models and showed no recognizable inference operation, which is
+// what a mistyped or outdated API root looks like. Another root is adopted
+// only when the configured credentials list a nonempty catalog there.
+func discoverAtAlternateRoots(ctx context.Context, up *config.Upstream, base string, primary modelRefreshResult, md config.ModelDiscoveryCfg) modelRefreshResult {
+	if !primary.reachable || primary.capabilities[protocol.Chat].Supported || primary.capabilities[protocol.Messages].Supported {
+		return primary
+	}
+	for _, root := range alternateAPIRoots(base, primary.notFound) {
+		if ctx.Err() != nil {
+			break
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		res := discoverModelsAtBase(attemptCtx, up, root, md)
+		cancel()
+		if res.err != nil || len(res.models) == 0 || res.capabilities[protocol.Chat].Unsupported && res.capabilities[protocol.Messages].Unsupported {
+			continue
+		}
+		res.selectedBase = root
+		res.pathChange = displayPath(base) + " → " + displayPath(root)
+		return res
+	}
+	return primary
+}
+
+func displayPath(base string) string {
+	u, err := url.Parse(base)
+	if err != nil || strings.Trim(u.Path, "/") == "" {
+		return "/"
+	}
+	return strings.TrimRight(u.Path, "/")
+}
+
+func discoverModelsAtBase(ctx context.Context, up *config.Upstream, base string, md config.ModelDiscoveryCfg) modelRefreshResult {
 	keys := config.NormalizeAPIKeys(up.APIKeys)
 	keyCount := len(keys)
 	if len(keys) == 0 {
 		keys = []string{""}
 	}
-	client := discoveryClient(md, 20*time.Second)
+	client := debugHTTPClientFromContext(ctx, discoveryClient(md, 20*time.Second))
 	defer client.CloseIdleConnections()
 	probeUp := *up
 	probeUp.BaseURL = base
@@ -603,6 +770,8 @@ func discoverModelsAtBase(ctx context.Context, up *config.Upstream, base string,
 	models := []string{}
 	failures := []string{}
 	validEmpty := false
+	reachable, notFound := false, false
+	missing := func(status int) bool { return status == 404 || status == 405 || status == 410 }
 	for _, key := range keys {
 		if ctx.Err() != nil {
 			failures = append(failures, "endpoint discovery deadline exceeded or cancelled")
@@ -618,11 +787,11 @@ func discoverModelsAtBase(ctx context.Context, up *config.Upstream, base string,
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("User-Agent", "OpenAI/Python 1.99.0")
 		applyModelDiscoveryAuth(req, &probeUp, key)
-		dbgEvent(dbg, "discovery.request", map[string]any{"upstream_id": up.ID, "method": req.Method, "url": dbg.URL(req.URL.String()), "headers": dbg.Headers(req.Header)})
 		resp, doErr := client.Do(req)
 		if doErr == nil && (resp.StatusCode == 401 || resp.StatusCode == 403 || resp.StatusCode == 404 || resp.StatusCode == 405) {
 			// A models endpoint may use different authentication from its chat
 			// endpoints. Retry credentials, but never infer operation support.
+			reachable, notFound = true, notFound || missing(resp.StatusCode)
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 			resp.Body.Close()
 			alternate := probeUp
@@ -639,7 +808,6 @@ func discoverModelsAtBase(ctx context.Context, up *config.Upstream, base string,
 			resp, doErr = client.Do(req)
 		}
 		if doErr != nil {
-			dbgEvent(dbg, "discovery.error", map[string]any{"upstream_id": up.ID, "method": req.Method, "url": dbg.URL(req.URL.String()), "error": doErr.Error()})
 			cancel()
 			failure := "models request transport failure"
 			if errors.Is(doErr, context.DeadlineExceeded) || errors.Is(doErr, context.Canceled) {
@@ -651,7 +819,7 @@ func discoverModelsAtBase(ctx context.Context, up *config.Upstream, base string,
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		resp.Body.Close()
 		cancel()
-		dbgEvent(dbg, "discovery.response", map[string]any{"upstream_id": up.ID, "status": resp.StatusCode, "headers": dbg.Headers(resp.Header), "body": dbg.Body(body, resp.Header.Get("Content-Type"))})
+		reachable, notFound = true, notFound || missing(resp.StatusCode)
 		if readErr != nil {
 			failures = append(failures, "models response read failed")
 			continue
@@ -677,7 +845,7 @@ func discoverModelsAtBase(ctx context.Context, up *config.Upstream, base string,
 	}
 	sort.Strings(models)
 	catalog := modelalias.Build(models, nil)
-	result := modelRefreshResult{capabilities: capabilities, models: catalog.Models, modelAliases: catalog.Aliases, selectedBase: base, keyCount: keyCount}
+	result := modelRefreshResult{capabilities: capabilities, models: catalog.Models, modelAliases: catalog.Aliases, selectedBase: base, keyCount: keyCount, reachable: reachable, notFound: notFound}
 	result.validEmpty = validEmpty && len(models) == 0 && len(failures) == 0
 	if len(models) == 0 {
 		detail := "no key returned a valid model list"

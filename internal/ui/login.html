@@ -8,88 +8,77 @@
 <meta name="theme-color" content="#151514" />
 <meta name="admin-base-path" content="__AISENSE_BASE_PATH__" />
 <title>Login / aisense</title>
+<link href="https://fonts.googleapis.com/css?family=Raleway:900,400" rel="stylesheet" type="text/css" />
 <style type="text/css">
-/* Same dark Cobalt / FluxBB theme as the panel, trimmed to what a login page uses. */
-.pun abbr, .pun blockquote, .pun cite, .pun dd, .pun dl, .pun dt, .pun fieldset, .pun form, .pun h1, .pun h2, .pun h3, .pun img, .pun li, .pun ol, .pun p, .pun table, .pun td, .pun th, .pun ul { margin: 0px; padding: 0px; border: 0px; }
-.pun ol, .pun ul { list-style: none; }
-.pun .clearer { height: 0px; width: 0px; line-height: 0; font-size: 0px; overflow: hidden; clear: both; }
-.pun .clearb { clear: both; }
-.pun, .pun .inbox, .pun .inform { min-height: 1px; }
-#brdfooter h2, .pun .required strong span { position: absolute; display: block; overflow: hidden; width: 0px; left: -9999em; text-indent: -9999em; }
-.pun { font: 68.75% Verdana, Helvetica, Arial, sans-serif; padding: 12px 0px; }
-.pun input, .pun legend, .pun select { font-size: 10px; font-family: verdana, helvetica, arial, sans-serif; }
-.pun strong { font-weight: 700; }
-.pun dl, .pun ol, .pun p, .pun ul { font-size: 11px; padding: 3px 0px; }
-.pun h2 { font-size: 1em; font-weight: 400; padding: 4px 6px; }
-body, html { margin: 0px; padding: 0px; }
-.pun { max-width: 1070px; min-width: 0; margin: 0px auto; padding: 12px 20px; }
-#brdheader { margin: 0px 0px 12px; }
-#brdtitle p { padding-top: 0px; }
-.pun .block, .pun .blockform { margin-bottom: 12px; }
-.pun .box { border-style: solid; border-width: 1px; }
-#brdheader .box { border-top-width: 4px; border-radius: 4px; }
-.pun .block .inbox { padding: 6px 12px; }
-#brdtitle h1 { font-size: 22px; font-weight: 400; padding: 0px 0px 10px; font-family: Verdana, Helvetica, Arial, sans-serif; }
-#brdheader #brdtitle { padding: 12px 12px 0; }
-#brdtitle h1 a { color: rgb(234, 234, 234); }
-#brdtitle h1 a span { color: rgb(149, 184, 6); }
-#brdmenu li { display: inline; margin-right: 12px; }
-#brdmenu a:link, #brdmenu a:visited { text-decoration: none; }
-#brdmenu a:active, #brdmenu a:hover { text-decoration: underline; }
-#brdwelcome .conl { float: left; }
-#brdwelcome .conr { float: right; text-align: right; }
-.pun .blockform form { padding: 18px 18px 14px; }
-.pun .inform { padding-bottom: 12px; }
-.pun fieldset { padding: 0px 12px; border-style: solid; border-width: 1px; }
-.pun legend { padding: 0px 6px; }
-.pun .infldset { padding: 10px 0px 12px; }
-.pun label { display: block; padding: 4px 0px; }
-.pun label.conl { float: left; overflow: visible; margin-right: 10px; }
-.pun fieldset .rbox br { display: none; }
-.pun fieldset .rbox label { padding: 3px 0px 3px 25px; position: relative; vertical-align: middle; }
-.pun fieldset .rbox input { margin: 0px 9px 0px -25px; padding: 0px; width: 16px; position: relative; vertical-align: middle; }
-.pun .blockform .buttons { padding-left: 12px; }
-.pun .blockform .buttons input { margin-right: 8px; }
-.pun p.actions span { margin-right: 12px; }
-#brdwelcome, div.rbox input { line-height: 1.4em; }
-body { background-color: rgb(21, 21, 20); color: rgb(212, 212, 211); }
-.pun { color: rgb(212, 212, 211); }
-.pun .box { background-color: rgb(39, 39, 38); border-color: rgb(53, 53, 52); }
-.pun h2 { border-top-left-radius: 4px; border-top-right-radius: 4px; background-color: rgb(53, 53, 52); border-top: 1px solid rgb(53, 53, 52); border-right: 1px solid rgb(53, 53, 52); border-left: 1px solid rgb(53, 53, 52); padding: 8px; font-size: 11px; line-height: 1.4; font-weight: 700; color: rgb(187, 187, 187); }
-#brdmenu { background-color: rgb(53, 53, 52); color: rgb(212, 212, 211); }
-.pun legend { color: rgb(96, 160, 220); }
-.pun input { background-color: rgb(33, 33, 32); color: rgb(204, 204, 204); border: 1px solid rgb(62, 62, 61); }
-.pun input:hover { background-color: rgb(27, 27, 26); border-color: rgb(68, 68, 68); color: rgb(170, 170, 170); }
-.pun input:disabled, .pun input:disabled:hover { opacity: 0.5; background-color: rgb(27, 27, 26); color: rgb(204, 204, 204); border: 1px solid rgb(62, 62, 61); }
-.pun input:focus { outline: 0px; border-color: rgb(102, 102, 102); }
-.pun fieldset { border-color: rgb(96, 96, 96); }
-.pun a:link, .pun a:visited { color: rgb(96, 160, 220); text-decoration: none; }
-.pun a:active, .pun a:focus, .pun a:hover { color: rgb(128, 214, 255); }
-#brdmenu a:link, #brdmenu a:visited, #brdmenu a:active, #brdmenu a:hover { color: rgb(212, 212, 211); }
-
-/* aisense adapter: the same type scale, checkbox and button treatment as the panel. */
-html, body { background-color: rgb(21, 21, 20); color: rgb(212, 212, 211); font-family: Verdana, Helvetica, Arial, sans-serif; line-height: normal; }
-.pun label { font-weight: 700; }
-.pun legend, .pun input { font-weight: 400; }
-.pun input, .pun legend { font-size: 11px; }
-.pun fieldset input, .pun fieldset label, .pun fieldset legend, .pun fieldset p { font-size: 11px; line-height: 1.45; }
-.pun input[type=text], .pun input[type=password] { height: 20px; padding: 1px 5px; max-width: 100%; }
-/* the original gamesense submit button */
-.pun input[type=submit] { padding: 4px 8px; cursor: pointer; }
-.pun input[type=checkbox] { height: 16px; }
-.pun input:not([type=checkbox]):focus-visible { outline: none; box-shadow: none; }
-.pun input[type=checkbox]:focus-visible, .pun a:focus-visible { outline: 2px solid rgb(96, 160, 220); outline-offset: 2px; }
-.pun .dim { color: rgb(136, 136, 136); }
-#status { min-height: 18px; color: rgb(231, 138, 128); padding-left: 12px; }
-#status.working { color: rgb(136, 136, 136); }
+/* Copied directly from Gamesense/forums/style/Cobalt.min.css */
+.pun abbr,.pun blockquote,.pun cite,.pun dd,.pun dl,.pun dt,.pun fieldset,.pun form,.pun h1,.pun h2,.pun h3,.pun img,.pun li,.pun ol,.pun p,.pun table,.pun td,.pun th,.pun ul{margin:0;padding:0;border:0}
+.pun ol,.pun ul{list-style:none}
+.pun .clearer{height:0;width:0;line-height:0;font-size:0;overflow:hidden;clear:both}
+.pun .clearb{clear:both}
+.pun,.pun .inbox,.pun .inform{min-height:1px}
+#brdfooter h2,.pun .required strong span{position:absolute;display:block;overflow:hidden;width:0;left:-9999em;text-indent:-9999em}
+body,html{margin:0;padding:0;background-color:#151514;color:#d4d4d3;font-family:Verdana,Helvetica,Arial,sans-serif;line-height:normal}
+.pun{font:68.75%/1.4545em Verdana,Helvetica,Arial,sans-serif;line-height:normal;color:#d4d4d3;max-width:1070px;min-width:0;margin:0 auto;padding:12px 20px;box-sizing:border-box}
+.pun input,.pun legend,.pun select{font-size:11px;font-family:verdana,helvetica,arial,sans-serif}
+.pun strong{font-weight:700}
+.pun dl,.pun ol,.pun p,.pun ul{font-size:11px;padding:3px 0}
+.pun h2{border-top-left-radius:4px;border-top-right-radius:4px;background-color:#353534;border-top:1px solid #353534;border-right:1px solid #353534;border-left:1px solid #353534;padding:8px;font-size:11px;line-height:1.4;font-weight:700;position:relative;color:#bbb}
+#brdheader{margin:0 0 12px 0}
+#brdtitle p{padding-top:0}
+.pun .block,.pun .blockform{margin-bottom:12px}
+.pun .box{background-color:#272726;border-style:solid;border-width:1px;border-color:#353534}
+.pun .blockform .box{border-top:none;border-bottom-left-radius:4px;border-bottom-right-radius:4px}
+#brdheader .box{border-top-width:4px;border-radius:4px;border-color:#353534}
+.pun .block .inbox{padding:6px 12px}
+#brdtitle h1{font-size:1.8em;font-weight:400;padding:3px 0 8px 0;font-family:Raleway,Verdana}
+#brdtitle h1 a{color:#eaeaea;text-decoration:none}
+#brdtitle h1 a span,.gs-accent{color:#95b806}
+#brdmenu{background-color:#353534;color:#d4d4d3}
+#brdmenu li{display:inline;margin-right:12px}
+#brdmenu a:link,#brdmenu a:visited{color:#d4d4d3;text-decoration:none}
+#brdmenu a:active,#brdmenu a:hover{color:#d4d4d3;text-decoration:underline}
+#brdmenu li.isactive a{font-weight:700}
+#brdwelcome .conl,#brdfooter .conl{float:left}
+#brdwelcome .conr,#brdfooter .conr{float:right;text-align:right}
+#brdfooter{margin-bottom:0}
+#brdfooter .box{border-top:1px solid #353534;border-radius:4px}
+.pun .blockform form{padding:20px 20px 15px 20px}
+.pun .inform{padding-bottom:12px}
+.pun fieldset{padding:0 12px 0 12px;border-style:solid;border-width:1px;border-color:#606060}
+.pun legend{padding:0 6px;color:#60a0dc;font-weight:400}
+.pun .infldset{padding:9px 0 12px 0}
+.pun label{display:block;padding:3px 0;font-weight:700}
+.pun label.conl{float:left;overflow:visible;margin-right:10px}
+.pun fieldset .rbox br{display:none}
+.pun fieldset .rbox label{padding:3px 0 3px 25px;position:relative;vertical-align:middle;font-weight:400}
+.pun fieldset .rbox input{margin:0 9px 0 -25px;padding:0;width:16px;position:relative;vertical-align:middle}
+.pun .blockform .buttons{padding-left:12px}
+.pun .blockform .buttons input{margin-right:8px}
+.pun p.actions span{margin-right:12px}
+#brdwelcome,div.rbox input{line-height:1.4em}
+.pun input{background-color:#212120;color:#ccc;border:1px solid #3e3e3d;border-radius:0;font-weight:400}
+.pun input:hover{background-color:#1b1b1a;border-color:#444;color:#aaa}
+.pun input:disabled,.pun input:disabled:hover{opacity:.5;background-color:#1b1b1a;color:#ccc;border:1px solid #3e3e3d}
+.pun input:focus{outline:0;border-color:#666}
+.pun a:link,.pun a:visited{color:#60a0dc;text-decoration:none}
+.pun a:active,.pun a:focus,.pun a:hover{color:#80d6ff}
+.pun fieldset input,.pun fieldset label,.pun fieldset legend,.pun fieldset p{font-size:11px;line-height:1.45}
+.pun input[type=text],.pun input[type=password]{height:22px;padding:1px 5px;max-width:100%;box-sizing:border-box}
+.pun input[type=submit]{padding:4px 8px;cursor:pointer}
+.pun input[type=checkbox]{height:16px}
+.pun input:not([type=checkbox]):focus-visible{outline:none;box-shadow:none}
+.pun input[type=checkbox]:focus-visible,.pun a:focus-visible{outline:2px solid #60a0dc;outline-offset:2px}
+.pun .dim{color:#888}
+#status{min-height:18px;color:#ff4545;padding-left:12px}
+#status.working{color:#888}
 @media(max-width:600px),(pointer:coarse){
-  .pun { padding: 10px; }
-  .pun .blockform form { padding: 14px 14px 12px; }
-  .pun label.conl { float: none; margin-right: 0; }
-  .pun input[type=text], .pun input[type=password] { height: 44px; font-size: 16px; width: 100%; }
-  .pun input[type=submit] { min-height: 44px; }
-  .pun fieldset .rbox label { min-height: 44px; display: flex; align-items: center; }
-  .pun input[type=checkbox] { width: 20px; height: 20px; }
+  .pun{padding:10px}
+  .pun .blockform form{padding:14px 14px 12px}
+  .pun label.conl{float:none;margin-right:0}
+  .pun input[type=text],.pun input[type=password]{height:44px;font-size:16px;width:100%}
+  .pun input[type=submit]{min-height:44px}
+  .pun fieldset .rbox label{min-height:44px;display:flex;align-items:center}
+  .pun input[type=checkbox]{width:20px;height:20px}
 }
 /* gamesense divider, pinned to the top edge. The colours flow; reduced motion only slows it down. */
 .top-divider{position:sticky;top:0;z-index:2147483000;height:2px;padding:0;margin:0;overflow:hidden;background:#1e5799;border-bottom:1px solid #000}
@@ -99,7 +88,7 @@ html, body { background-color: rgb(21, 21, 20); color: rgb(212, 212, 211); font-
 </style>
 </head>
 <body>
-<div class="top-divider"></div>
+<div class="top-divider gs-divider"></div>
 <div id="punlogin" class="pun">
 <div class="top-box"></div>
 <div class="punwrap">
@@ -108,7 +97,7 @@ html, body { background-color: rgb(21, 21, 20); color: rgb(212, 212, 211); font-
     <div class="box">
       <div id="brdtitle" class="inbox">
         <h1><a href="/">ai<span>sense</span></a></h1>
-        <div id="brddesc"></div>
+        <div id="brddesc"><p><span></span></p></div>
       </div>
       <div id="brdmenu" class="inbox">
         <ul>
@@ -161,7 +150,7 @@ html, body { background-color: rgb(21, 21, 20); color: rgb(212, 212, 211); font-
   <div id="brdfooter" class="block">
     <div class="box">
       <div class="inbox">
-        <p class="conl dim">aisense</p>
+        <p class="conl">ai<span class="gs-accent">sense</span></p>
         <div class="clearer"></div>
       </div>
     </div>

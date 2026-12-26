@@ -105,6 +105,13 @@ func ValidateBaseURL(baseURL string) error {
 	if u.RawQuery != "" || u.Fragment != "" {
 		return &url.Error{Op: "parse", URL: baseURL, Err: errQueryOrFragment}
 	}
+	if u.User != nil {
+		// net/http sends an Authorization: Basic header for any request URL
+		// that carries userinfo, regardless of the upstream's configured
+		// AuthMode — accepting one here would let an admin edit silently
+		// inject a credential header (and leak it to whatever host it names).
+		return &url.Error{Op: "parse", URL: baseURL, Err: errUserinfoNotAllowed}
+	}
 	return nil
 }
 
@@ -113,9 +120,10 @@ type baseURLError string
 func (e baseURLError) Error() string { return string(e) }
 
 const (
-	errInvalidScheme   baseURLError = "scheme must be http or https"
-	errQueryOrFragment baseURLError = "query strings and fragments are not allowed"
-	errInvalidAbsolute baseURLError = "absolute host is required"
+	errInvalidScheme      baseURLError = "scheme must be http or https"
+	errQueryOrFragment    baseURLError = "query strings and fragments are not allowed"
+	errInvalidAbsolute    baseURLError = "absolute host is required"
+	errUserinfoNotAllowed baseURLError = "a user:password@ prefix is not allowed in a base URL"
 )
 
 // ExactEndpointIdentity identifies duplicates including their protocol.

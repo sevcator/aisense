@@ -49,6 +49,17 @@ func TestPresentationNames(t *testing.T) {
 	}
 }
 
+func TestPresentationUsesConfiguredTextMatchPercentage(t *testing.T) {
+	models := []string{"deepseek-v4-flash", "deepseak-v4-flash"}
+	if got := PresentationNames(models, VariantOptions{}); len(got) != 2 {
+		t.Fatalf("default 95%% threshold merged models: %v", got)
+	}
+	got := PresentationNames(models, VariantOptions{TextMatchPercentage: 90})
+	if len(got) != 1 {
+		t.Fatalf("90%% threshold did not merge a unique close spelling: %v", got)
+	}
+}
+
 func TestAgentPrefixMergesIntoBareModelPresentation(t *testing.T) {
 	// Prefixed wrapper routes collapse into the bare model: one picker entry.
 	list := PresentationNames([]string{"claude-opus-4.6", "ag/claude-opus-4.6", "antigravity/claude-opus-4.6", "cf/@cf/meta/llama-3.1-70b", "cloudflare-ai/@cf/meta/llama-3.1-70b"}, VariantOptions{})
@@ -61,5 +72,29 @@ func TestAgentPrefixMergesIntoBareModelPresentation(t *testing.T) {
 		if strings.Contains(name, "/") {
 			t.Fatalf("slash name leaked into picker: %#v", list)
 		}
+	}
+}
+
+func TestPresentationAutomaticVariantsCollapsesFamilies(t *testing.T) {
+	in := []string{
+		"claude-opus-4.6", "claude-opus-4.6-free", "claude-opus-4.6-thinking",
+		"deepseek-v4-pro", "deepseek-v4-pro-0813-free", "deepseek-v4-pro-free",
+		"gemini-3-flash", "gemini-3-flash-preview",
+		"gemini-3.5-flash-extra-low", "gemini-3.5-flash-high",
+		"glm-5.3", "glm-5.3-free", "glm-5.3-flash", "glm-5.3-flash-free",
+		"qwen3.8-max", "qwen3.8-max-0902-free", "qwen3.8-max-preview", "qwen-3.8-max-free",
+	}
+	got := PresentationNames(in, VariantOptions{AutomaticVariants: true})
+	want := []string{
+		"claude-opus-4.6",
+		"deepseek-v4-pro",
+		"gemini-3-flash",
+		"gemini-3.5-flash",
+		"glm-5.3",
+		"glm-5.3-flash",
+		"qwen3.8-max",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("AutomaticVariants presentation:\n got: %v\nwant: %v", got, want)
 	}
 }

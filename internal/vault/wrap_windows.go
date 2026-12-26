@@ -4,14 +4,13 @@ package vault
 
 import (
 	"fmt"
-	"os"
 	"syscall"
 	"unsafe"
 )
 
-// Windows protects the data key with DPAPI under the account aisense runs as:
-// no secret of ours is stored anywhere, and another account or machine cannot
-// unprotect the blob even with the file in hand.
+// Legacy Windows DPAPI support is retained strictly for reading old vaults so
+// they automatically migrate to the cross-OS portable key file on load. All new
+// writes use wrapWithKeyFileInDir so vaults work identically across any OS.
 var (
 	crypt32           = syscall.NewLazyDLL("crypt32.dll")
 	kernel32dll       = syscall.NewLazyDLL("kernel32.dll")
@@ -20,11 +19,8 @@ var (
 	procLocalFree     = kernel32dll.NewProc("LocalFree")
 )
 
-// cryptProtectUIForbidden: never prompt, aisense runs unattended.
 const cryptProtectUIForbidden = 0x1
 
-// appEntropy binds a blob to aisense, so another DPAPI user of this account
-// cannot unprotect it by accident.
 var appEntropy = []byte("aisense.vault.v1")
 
 type dataBlob struct {
@@ -52,29 +48,19 @@ func (b dataBlob) free() {
 	}
 }
 
-func wrapKey(key []byte) ([]byte, error) {
-	// A named key file is a deliberate choice — a portable installation, or one
-	// key shared by a service account — so it wins over DPAPI.
-	if os.Getenv(KeyPathEnv) != "" {
-		return wrapWithKeyFile(key)
-	}
-	if blob, err := protectDPAPI(key); err == nil {
-		return append([]byte{tagDPAPI}, blob...), nil
-	}
-	// A locked-down or roaming profile can refuse DPAPI; the key file in the
-	// user's config directory keeps the file readable on this machine.
-	return wrapWithKeyFile(key)
+func wrapKeyInDir(dir string, key []byte) ([]byte, error) {
+	return wrapWithKeyFileInDir(dir, key)
 }
 
-func unwrapKey(blob []byte) ([]byte, error) {
+func unwrapKeyInDir(dir string, blob []byte) ([]byte, error) {
 	if len(blob) == 0 {
 		return nil, fmt.Errorf("vault: wrapped key is missing")
 	}
 	switch blob[0] {
+	case tagKeyFile:
+		return unwrapWithKeyFileInDir(dir, blob[1:])
 	case tagDPAPI:
 		return unprotectDPAPI(blob[1:])
-	case tagKeyFile:
-		return unwrapWithKeyFile(blob[1:])
 	default:
 		return nil, fmt.Errorf("vault: unknown key protection %d", blob[0])
 	}
@@ -100,7 +86,7 @@ func unprotectDPAPI(sealed []byte) ([]byte, error) {
 		cryptProtectUIForbidden, uintptr(unsafe.Pointer(&out)),
 	)
 	if ret == 0 {
-		return nil, fmt.Errorf("vault: this file belongs to another Windows account or machine: %w", err)
+		return nil, fmt.Errorf("vault: this legacy file belongs to another Windows account or machine: %w", err)
 	}
 	defer out.free()
 	return out.bytes(), nil

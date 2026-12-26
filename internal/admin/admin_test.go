@@ -19,8 +19,6 @@ import (
 	"time"
 
 	"aisense/internal/config"
-	"aisense/internal/debuglog"
-	"aisense/internal/routehealth"
 	"aisense/internal/store"
 )
 
@@ -44,69 +42,6 @@ func testServer(t *testing.T) (*Server, *config.Manager) {
 	}
 	t.Cleanup(func() { st.Close() })
 	return &Server{Cfg: cfg, Store: st, UI: []byte("<html>panel</html>"), Login: []byte("<html>login</html>")}, cfg
-}
-
-func TestLoggingSettingsRuntimePersistenceAndWriteFailure(t *testing.T) {
-	srv, cfg := testServer(t)
-	dir := t.TempDir()
-	trace := debuglog.NewDynamic(dir, "", func() bool { return cfg.Get().LoggingEnabled })
-	defer trace.Close()
-	srv.Debug = trace
-	if err := cfg.SetLoggingValidator(trace.Validate); err != nil {
-		t.Fatal(err)
-	}
-	save := func(body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, "/admin/api/settings", strings.NewReader(body))
-		req.SetBasicAuth("admin", "correct-horse")
-		res := httptest.NewRecorder()
-		srv.Handle(res, req)
-		return res
-	}
-	if cfg.Get().LoggingEnabled {
-		t.Fatal("logging should default off")
-	}
-	if res := save(`{"logging_enabled":true}`); res.Code != 200 {
-		t.Fatalf("enable: %d %s", res.Code, res.Body.String())
-	}
-	if !trace.Enabled() {
-		t.Fatal("logger did not enable")
-	}
-	if res := save(`{"usage":{"enabled":false}}`); res.Code != 200 || !trace.Enabled() {
-		t.Fatal("partial settings reset logging")
-	}
-	// The Settings UI reads the same value through the state endpoint.
-	stateReq := httptest.NewRequest(http.MethodGet, "/admin/api/state", nil)
-	stateReq.SetBasicAuth("admin", "correct-horse")
-	state := httptest.NewRecorder()
-	srv.Handle(state, stateReq)
-	if !strings.Contains(state.Body.String(), `"logging_enabled":true`) {
-		t.Fatal("state missing logging setting")
-	}
-	var statePaths struct {
-		ConfigPath string `json:"config_path"`
-	}
-	if err := json.Unmarshal(state.Body.Bytes(), &statePaths); err != nil || statePaths.ConfigPath != cfg.Path() {
-		t.Fatalf("state config path = %q, error = %v", statePaths.ConfigPath, err)
-	}
-	trace.Event("", "enabled-marker", nil)
-	if res := save(`{"logging_enabled":false}`); res.Code != 200 || trace.Enabled() {
-		t.Fatal("disable failed")
-	}
-	before, _ := os.ReadFile(trace.Path())
-	trace.Event("", "disabled-marker", nil)
-	after, _ := os.ReadFile(trace.Path())
-	if string(before) != string(after) {
-		t.Fatal("disable still writes")
-	}
-	bad := debuglog.NewDynamic(filepath.Join(dir, "missing", "parent"), "", func() bool { return cfg.Get().LoggingEnabled })
-	defer bad.Close()
-	srv.Debug = bad
-	if err := cfg.SetLoggingValidator(bad.Validate); err != nil {
-		t.Fatal(err)
-	}
-	if res := save(`{"logging_enabled":true}`); res.Code != 500 || cfg.Get().LoggingEnabled {
-		t.Fatalf("fake success on bad path: %d %s", res.Code, res.Body.String())
-	}
 }
 
 func TestLoginPageAndBasicAPICompatibility(t *testing.T) {
@@ -151,7 +86,13 @@ func TestLegacyTokenHeaderIsNotAccepted(t *testing.T) {
 }
 
 func TestStateRedactsPanelPassword(t *testing.T) {
-	srv, _ := testServer(t)
+	srv, cfg := testServer(t)
+	if err := cfg.Update(func(c *config.Config) error {
+		c.Server.Admin.KeyManagementToken = "aisense_mgmt_private-state-secret"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	req := httptest.NewRequest(http.MethodGet, "/admin/api/state", nil)
 	req.SetBasicAuth("admin", "correct-horse")
 	res := httptest.NewRecorder()
@@ -163,8 +104,8 @@ func TestStateRedactsPanelPassword(t *testing.T) {
 	if err := json.Unmarshal(res.Body.Bytes(), &state); err != nil {
 		t.Fatal(err)
 	}
-	if state.Server.Admin.Password != "" || state.Server.Admin.Token != "" {
-		t.Fatalf("admin secrets leaked: password=%q token=%q", state.Server.Admin.Password, state.Server.Admin.Token)
+	if state.Server.Admin.Password != "" || state.Server.Admin.Token != "" || state.Server.Admin.KeyManagementToken != "" {
+		t.Fatalf("admin secrets leaked: password=%q legacy_token=%q key_management_token=%q", state.Server.Admin.Password, state.Server.Admin.Token, state.Server.Admin.KeyManagementToken)
 	}
 	if state.Server.Admin.Username != "admin" {
 		t.Fatalf("username = %q", state.Server.Admin.Username)
@@ -257,24 +198,6 @@ func TestAdminUIStreamsTestResultsOnlyInModal(t *testing.T) {
 	}
 }
 
-func TestAdminUIExposesHealthAndRequestedHitchanceControls(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "ui", "index.html"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := string(raw)
-	for _, required := range []string{`id="hc-enabled"`, `id="hc-start-timeout"`, `id="hc-confirmations"`, `id="hc-rules"`, `id="overlay-hc-rule"`, "response_start_timeout_seconds", "upstreams/health", "UPSTREAM_HEALTH", "refreshUpstreamHealth", "endpoint_state", "health.keys", "health.hit_chance", "k.hit_chance", `id="hc-rule-match"`, "match_any"} {
-		if !strings.Contains(text, required) {
-			t.Fatalf("health-aware UI missing %q", required)
-		}
-	}
-	for _, removed := range []string{"retry_cycles", "cooling_retry_seconds", "upstream_cache_ttl_hours", "sticky_upstream_ttl_hours"} {
-		if strings.Contains(text, removed) {
-			t.Fatalf("removed Hitchance setting remains in UI: %s", removed)
-		}
-	}
-}
-
 func TestAdminUIExposesEditableUpstreamModelAliases(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "ui", "index.html"))
 	if err != nil {
@@ -325,53 +248,6 @@ func TestAdminUIModelsAvailableUsesCachedUpstreamsWithoutTelemetry(t *testing.T)
 	}
 	if strings.Contains(text, "Available Models") {
 		t.Fatal("legacy Available Models heading remains")
-	}
-}
-
-func TestAdminDebugTraceExcludesPayloadsAndUIEvents(t *testing.T) {
-	srv, _ := testServer(t)
-	path := filepath.Join(t.TempDir(), "debug.log")
-	trace, err := debuglog.NewRaw(path, 1<<20, 2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer trace.Close()
-	srv.Debug = trace
-
-	req := httptest.NewRequest(http.MethodGet, "/?x=1", nil)
-	req.SetBasicAuth("admin", "correct-horse")
-	res := httptest.NewRecorder()
-	srv.Handle(res, req)
-	if res.Code != http.StatusOK {
-		t.Fatalf("panel status=%d body=%q", res.Code, res.Body.String())
-	}
-
-	uiReq := httptest.NewRequest(http.MethodPost, "/admin/api/debug/event", strings.NewReader(`{"type":"page.view","view":"settings","target":{"id":"navsettings"}}`))
-	uiReq.Header.Set("Content-Type", "application/json")
-	uiReq.SetBasicAuth("admin", "correct-horse")
-	uiRes := httptest.NewRecorder()
-	srv.Handle(uiRes, uiReq)
-	if uiRes.Code != http.StatusOK {
-		t.Fatalf("debug event status=%d body=%q", uiRes.Code, uiRes.Body.String())
-	}
-	if err := trace.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	logged, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	out := string(logged)
-	for _, want := range []string{`"event":"admin.request"`, `"event":"admin.response"`, `"handler":"admin.serveUI"`} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("debug log missing %q:\n%s", want, out)
-		}
-	}
-	for _, secret := range []string{"correct-horse", "navsettings", "page.view", "/?x=1", "Authorization"} {
-		if strings.Contains(out, secret) {
-			t.Fatalf("debug log leaked %q", secret)
-		}
 	}
 }
 
@@ -443,45 +319,17 @@ func TestCRUDPreservesHiddenFieldsAndReportsMissingObjects(t *testing.T) {
 	if res := request(http.MethodPost, "/admin/api/proxies", `{"urls":["socks5://two.example:1080"]}`); res.Code != http.StatusOK {
 		t.Fatalf("proxy add status=%d body=%s", res.Code, res.Body.String())
 	}
-	if res := request(http.MethodPost, "/admin/api/proxies/update", `{"old_url":"socks5://two.example:1080","new_url":"http://one.example:8080"}`); res.Code != http.StatusBadRequest {
-		t.Fatalf("duplicate proxy edit status=%d body=%s", res.Code, res.Body.String())
+	if res := request(http.MethodPost, "/admin/api/proxies", `{"urls":["http://one.example:8080"]}`); res.Code != http.StatusOK || strings.Contains(res.Body.String(), "one.example") {
+		t.Fatalf("duplicate proxy add status=%d body=%s", res.Code, res.Body.String())
+	}
+	if len(cfg.Get().Proxies.List) != 2 {
+		t.Fatalf("duplicate proxy mutated list: %#v", cfg.Get().Proxies.List)
+	}
+	if res := request(http.MethodDelete, "/admin/api/proxies?url="+url.QueryEscape("socks5://two.example:1080"), ""); res.Code != http.StatusOK {
+		t.Fatalf("proxy delete status=%d body=%s", res.Code, res.Body.String())
 	}
 	if res := request(http.MethodDelete, "/admin/api/proxies?url="+url.QueryEscape("http://missing.example:8080"), ""); res.Code != http.StatusNotFound {
 		t.Fatalf("missing proxy delete status=%d body=%s", res.Code, res.Body.String())
-	}
-}
-
-func TestUpstreamHealthEndpointAndSettingsValidation(t *testing.T) {
-	srv, cfg := testServer(t)
-	up := &config.Upstream{ID: "up", AuthMode: "none", Type: "openai", BaseURL: "https://example.com/v1", Models: []string{"model"}, Enabled: true}
-	if err := cfg.Update(func(c *config.Config) error {
-		c.Upstreams = []*config.Upstream{up}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	srv.healthManager().MarkFailure(cfg.Get().Upstreams[0], "model", routehealth.Model, time.Minute, "model unavailable")
-	req := httptest.NewRequest(http.MethodGet, "/admin/api/upstreams/health", nil)
-	req.SetBasicAuth("admin", "correct-horse")
-	res := httptest.NewRecorder()
-	srv.Handle(res, req)
-	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"status":"degraded"`) || !strings.Contains(res.Body.String(), `"model":"model"`) {
-		t.Fatalf("health response status=%d body=%s", res.Code, res.Body.String())
-	}
-
-	req = httptest.NewRequest(http.MethodPost, "/admin/api/settings", strings.NewReader(`{"hitchance":{"retry_cycles":11,"response_start_timeout_seconds":20}}`))
-	req.SetBasicAuth("admin", "correct-horse")
-	res = httptest.NewRecorder()
-	srv.Handle(res, req)
-	if res.Code != http.StatusBadRequest || !strings.Contains(res.Body.String(), "retry_cycles") {
-		t.Fatalf("invalid settings status=%d body=%s", res.Code, res.Body.String())
-	}
-	req = httptest.NewRequest(http.MethodPost, "/admin/api/settings", strings.NewReader(`{"failover":{"mode":"stop_on_selected","default_fail_codes":[500]}}`))
-	req.SetBasicAuth("admin", "correct-horse")
-	res = httptest.NewRecorder()
-	srv.Handle(res, req)
-	if res.Code != http.StatusBadRequest || !strings.Contains(res.Body.String(), "failover") {
-		t.Fatalf("legacy settings not rejected: status=%d body=%s", res.Code, res.Body.String())
 	}
 }
 
@@ -1177,8 +1025,8 @@ func TestCachedRoutesEndpointAndStatsUsedModels(t *testing.T) {
 	if len(cRes.Routes) != 1 || cRes.Routes[0].Model != "gpt-5.6-sol" {
 		t.Fatalf("expected 1 route gpt-5.6-sol, got %#v", cRes.Routes)
 	}
-	if cRes.TTLHours != 24 {
-		t.Fatalf("expected TTLHours = 24, got %d", cRes.TTLHours)
+	if cRes.TTLHours != 0 {
+		t.Fatalf("successful history must not expire, got TTLHours = %d", cRes.TTLHours)
 	}
 
 	// Test GET /admin/api/stats contains used_models
@@ -1200,11 +1048,11 @@ func TestCachedRoutesEndpointAndStatsUsedModels(t *testing.T) {
 	}
 }
 
-func TestSettingsHitchanceTTLPersistence(t *testing.T) {
+func TestSettingsRoutingTTLPersistence(t *testing.T) {
 	srv, cfg := testServer(t)
 
 	// Valid TTL configuration
-	body := `{"hitchance":{"retry_cycles":2,"response_start_timeout_seconds":20,"upstream_cache_ttl_hours":48,"sticky_upstream_ttl_hours":12}}`
+	body := `{"routing":{"response_start_timeout_seconds":20,"upstream_cache_ttl_hours":48,"sticky_upstream_ttl_hours":12,"remove_invalid_keys":true,"queue_target_requests":true}}`
 	req := httptest.NewRequest(http.MethodPost, "/admin/api/settings", strings.NewReader(body))
 	req.SetBasicAuth("admin", "correct-horse")
 	res := httptest.NewRecorder()
@@ -1213,13 +1061,19 @@ func TestSettingsHitchanceTTLPersistence(t *testing.T) {
 		t.Fatalf("settings save status = %d body = %s", res.Code, res.Body.String())
 	}
 
-	fo := cfg.Get().Hitchance
+	fo := cfg.Get().Routing
 	if fo.UpstreamCacheTTLHours != 48 || fo.StickyUpstreamTTLHours != 12 {
 		t.Fatalf("expected TTLs (48, 12), got (%d, %d)", fo.UpstreamCacheTTLHours, fo.StickyUpstreamTTLHours)
 	}
+	if !fo.RemoveInvalidKeys {
+		t.Fatal("invalid-key cleanup setting was not saved")
+	}
+	if !fo.QueueTargetRequests {
+		t.Fatal("target queue setting was not saved")
+	}
 
 	// Invalid TTL range (> 720 hours)
-	badBody := `{"hitchance":{"retry_cycles":2,"response_start_timeout_seconds":20,"upstream_cache_ttl_hours":1000}}`
+	badBody := `{"routing":{"response_start_timeout_seconds":20,"upstream_cache_ttl_hours":1000}}`
 	badReq := httptest.NewRequest(http.MethodPost, "/admin/api/settings", strings.NewReader(badBody))
 	badReq.SetBasicAuth("admin", "correct-horse")
 	badRes := httptest.NewRecorder()

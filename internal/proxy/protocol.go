@@ -5,18 +5,25 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 
 	"aisense/internal/config"
-	"aisense/internal/hitchance"
 	"aisense/internal/modelalias"
 	"aisense/internal/protocol"
+	"aisense/internal/upstreamerror"
 )
 
 func (p *Proxy) forwardOnceWithKey(up *config.Upstream, typ, prefix string, r *http.Request, body []byte, capture *bytes.Buffer, w http.ResponseWriter, key string) (*forwardResult, error) {
+	alreadySent := p.providerSessionRequired(up) || strings.TrimSpace(r.Header.Get("X-Opencode-Session")) != ""
+	fr, err := p.forwardOnceWithKeyRequest(up, typ, prefix, r, body, capture, w, key)
+	return p.retryProviderSession(up, typ, prefix, r, body, capture, w, key, alreadySent, fr, err)
+}
+
+func (p *Proxy) forwardOnceWithKeyRequest(up *config.Upstream, typ, prefix string, r *http.Request, body []byte, capture *bytes.Buffer, w http.ResponseWriter, key string) (*forwardResult, error) {
 	op := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, prefix), "/")
 	// Antigravity account-ban protection: when the per-attempt route targets
 	// an Antigravity-backed model (ag/ or antigravity/ prefix), sanitize the
@@ -35,6 +42,8 @@ func (p *Proxy) forwardOnceWithKey(up *config.Upstream, typ, prefix string, r *h
 	identityBytes, _ := json.Marshal([]any{up.BaseURL, up.APIKeys, up.AuthMode, up.OAuth, up.UseProxy, p.Cfg.Get().Proxies, p.Cfg.Get().ModelDiscovery.IgnoreCertErrors, key, r.Header.Get("Authorization"), r.Header.Get("X-Api-Key")})
 	identity := string(identityBytes)
 	send := func(ctx context.Context, operation string, b []byte) (*http.Response, error) {
+		b = p.prepareImplicitOutputBudget(up, protocol.Format(operation), b, key)
+		b = p.prepareCompletionTokens(up, protocol.Format(operation), b)
 		req, err := p.buildUpstreamRequest(up, protocol.Format(operation), r.WithContext(ctx), b, protocol.Endpoint(up.BaseURL, operation), key, san)
 		if err != nil {
 			return nil, err
@@ -60,6 +69,12 @@ func (p *Proxy) forwardOnceWithKey(up *config.Upstream, typ, prefix string, r *h
 		var err error
 		native, err = p.forwardNative(up, typ, prefix, r, body, capture, w, key, san)
 		if err != nil {
+			if errors.Is(err, errStreamBroken) {
+				if native != nil {
+					return native, nil
+				}
+				return nil, nil
+			}
 			return nil, err
 		}
 		if native.committed || native.status >= 200 && native.status < 300 {
@@ -72,10 +87,17 @@ func (p *Proxy) forwardOnceWithKey(up *config.Upstream, typ, prefix string, r *h
 			}
 			return native, nil
 		}
-		decision := hitchance.Classify(p.Cfg.Get().Hitchance, hitchance.Input{Status: native.status, Body: native.body, Header: native.header, UpstreamID: up.ID, Model: modelFromBody(body)})
-		// Only a bare status (no recognised error text) can mean the endpoint speaks
-		// the other protocol; a matched error text is the provider's real answer.
-		if decision.Action == "" || decision.Action == "ignore" || decision.TextMatched || decision.Scope != "key" && decision.Scope != "endpoint" {
+		// "Cannot read images" is the provider's real answer, not a sign that the
+		// endpoint speaks the other protocol.
+		if visionRejection(body, native.body) {
+			native.visionRejected = true
+			return native, nil
+		}
+		// A structured provider error is a real answer. Probe alternative
+		// protocols only for bare endpoint/auth statuses.
+		text := strings.TrimSpace(upstreamerror.ErrorText(native.body))
+		missingEndpoint := native.status == 404 && (text == "not found" || text == "no such endpoint" || text == "route not found" || text == "404 page not found")
+		if upstreamerror.HasErrorEnvelope(native.body) && !missingEndpoint || native.notice != "" || nameRefused(native) || modelDown(native) {
 			return native, nil
 		}
 		if modelalias.RetryableError(native.status, string(native.body)) || bytes.Contains(native.body, []byte("data:")) {
@@ -105,6 +127,9 @@ func (p *Proxy) forwardOnceWithKey(up *config.Upstream, typ, prefix string, r *h
 			return native, nil
 		}
 		fr, err := p.forwardNative(up, typ, prefix, r, body, capture, w, key, san)
+		if errors.Is(err, errStreamBroken) {
+			return fr, nil
+		}
 		if err == nil && fr.status >= 200 && fr.status < 300 {
 			evidence := fr.body
 			if fr.committed && capture != nil {
@@ -133,7 +158,10 @@ func (p *Proxy) forwardOnceWithKey(up *config.Upstream, typ, prefix string, r *h
 	}
 	converted, err := protocol.Request(body, typ)
 	if err != nil {
-		return conversionFailure(typ, 400, err), nil
+		fr := conversionFailure(typ, 400, err)
+		// The converter carries text only, so images cannot reach this upstream.
+		fr.visionRejected = mayHaveImages(body) && strings.Contains(err.Error(), "image")
+		return fr, nil
 	}
 	// Conversion is content-preserving, so the converted payload inherits the
 	// sanitization of the input; this second idempotent pass guarantees the
@@ -148,7 +176,7 @@ func (p *Proxy) forwardOnceWithKey(up *config.Upstream, typ, prefix string, r *h
 		return nil, err
 	}
 	defer resp.Body.Close()
-	fr := &forwardResult{status: resp.StatusCode, header: resp.Header.Clone()}
+	fr := &forwardResult{status: resp.StatusCode, header: resp.Header.Clone(), startGuard: responseGuard(resp)}
 	for k := range fr.header {
 		if hopHeaders[k] {
 			fr.header.Del(k)
@@ -158,9 +186,8 @@ func (p *Proxy) forwardOnceWithKey(up *config.Upstream, typ, prefix string, r *h
 		fr.header.Del(k)
 	}
 	fr.header.Set("Content-Type", "application/json")
-	if resp.Header.Get("Content-Encoding") != "" && resp.Header.Get("Content-Encoding") != "identity" {
-		return conversionFailure(typ, 502, fmt.Errorf("unsupported encoded cross-format response")), nil
-	}
+	encoding := resp.Header.Get("Content-Encoding")
+	encoded := encoding != "" && !strings.EqualFold(encoding, "identity")
 	if resp.StatusCode >= 300 || !strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
 		b, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20+1))
 		if err != nil {
@@ -169,11 +196,27 @@ func (p *Proxy) forwardOnceWithKey(up *config.Upstream, typ, prefix string, r *h
 		if len(b) > 32<<20 {
 			return conversionFailure(typ, 502, fmt.Errorf("converted response exceeds 32 MiB")), nil
 		}
+		if encoded {
+			plain, ok := decodeBody(encoding, b)
+			if !ok {
+				return conversionFailure(typ, 502, fmt.Errorf("unsupported encoded cross-format response")), nil
+			}
+			b = plain
+		}
 		if hasLogicalErrorEnvelope(b) && fr.status < 300 {
 			fr.status = logicalErrorStatus(b)
 		}
+		if fr.status < 300 {
+			if invalid := invalidSuccessfulAnswer(&forwardResult{status: fr.status, header: resp.Header, body: b}, typ); invalid != nil {
+				p.trace(r, "upstream.invalid_answer", map[string]any{"upstream_id": up.ID, "operation": dest, "content_type": resp.Header.Get("Content-Type"), "bytes": len(b)})
+				return invalid, nil
+			}
+			if notice, ok := cannedReply(resp.Header.Get("Content-Type"), b, len(body)); ok {
+				return cannedFailure(resp.Header, notice, typ), nil
+			}
+		}
 		if fr.status >= 300 {
-			fr.upstreamEvidence = &hitchance.Input{Status: fr.status, Body: b, Header: resp.Header.Clone()}
+			fr.upstreamEvidence = &upstreamEvidence{Status: fr.status, Body: b, Header: resp.Header.Clone()}
 			fr.body = protocol.Error(b, typ)
 		} else {
 			fr.body, err = protocol.Response(b, protocol.Format(dest))
@@ -184,15 +227,64 @@ func (p *Proxy) forwardOnceWithKey(up *config.Upstream, typ, prefix string, r *h
 				fr.body = san.restoreResponse(fr.body)
 			}
 			protocol.Shared.Remember(identity, dest)
+			// The client asked for a stream and the upstream sent one document.
+			if isStreaming(body) {
+				if events, err := protocol.Synthesize(fr.body, typ); err == nil {
+					fr.body = events
+					fr.header.Set("Content-Type", "text/event-stream")
+					fr.header.Set("Cache-Control", "no-cache")
+				}
+			}
 		}
 		if capture != nil {
 			capture.Write(fr.body)
 		}
 		return fr, nil
 	}
+	if encoded {
+		return conversionFailure(typ, 502, fmt.Errorf("unsupported encoded cross-format response")), nil
+	}
+	// Hold the opening back until it shows a real answer (streamhold.go): the
+	// conversion below commits on the first event it emits.
+	held, complete, rest, holdErr := holdStream(r.Context(), resp.Body)
+	if holdErr != nil {
+		return nil, holdErr
+	}
+	if complete {
+		if hasLogicalErrorEnvelope(held) {
+			status := logicalErrorStatus(held)
+			b, _ := json.Marshal(map[string]any{"error": map[string]any{"message": upstreamerror.ErrorText(held)}})
+			return &forwardResult{status: status, header: fr.header, body: protocol.Error(b, typ),
+				upstreamEvidence: &upstreamEvidence{Status: status, Body: held, Header: resp.Header.Clone()}}, nil
+		}
+		if notice, ok := cannedReply("text/event-stream", held, len(body)); ok {
+			return cannedFailure(resp.Header, notice, typ), nil
+		}
+		if invalid := invalidSuccessfulAnswer(&forwardResult{status: fr.status, header: fr.header, body: held}, typ); invalid != nil {
+			return invalid, nil
+		}
+		if streamWithoutAnswer(held) {
+			return nil, errEmptyStream
+		}
+	}
+	if reason := invalidCompletionAnswer(fr.header.Get("Content-Type"), held); reason != "" {
+		return invalidAnswerResult(fr.header, reason, typ), nil
+	}
+	// Validate the complete frames already held before emitting message_start.
+	// An unsupported opening block must fail over, not strand the client with
+	// an empty role chunk followed by a conversion error.
+	if err := preflightConvertedStream(protocol.Format(dest), held); err != nil {
+		if hasLogicalErrorEnvelope(held) {
+			status := logicalErrorStatus(held)
+			b, _ := json.Marshal(map[string]any{"error": map[string]any{"message": upstreamerror.ErrorText(held)}})
+			return &forwardResult{status: status, header: fr.header, body: protocol.Error(b, typ),
+				upstreamEvidence: &upstreamEvidence{Status: status, Body: held, Header: resp.Header.Clone()}}, nil
+		}
+		return nil, fmt.Errorf("%w: %v", errUnconvertibleStream, err)
+	}
 	stream := &protocol.Stream{From: protocol.Format(dest)}
 	rem := newSSERemapper(san)
-	reader := bufio.NewReader(resp.Body)
+	reader := bufio.NewReader(rest)
 	for {
 		frame, readErr := protocol.ReadFrame(reader)
 		var output []byte
@@ -219,9 +311,9 @@ func (p *Proxy) forwardOnceWithKey(up *config.Upstream, typ, prefix string, r *h
 					status = logicalErrorStatus(frame)
 					// This is an upstream error, not a converter rejection. Keep
 					// its error fields as evidence even though its wire format changes.
-					b, _ := json.Marshal(map[string]any{"error": map[string]any{"message": hitchance.ErrorText(frame)}})
+					b, _ := json.Marshal(map[string]any{"error": map[string]any{"message": upstreamerror.ErrorText(frame)}})
 					return &forwardResult{status: status, header: fr.header, body: protocol.Error(b, typ),
-						upstreamEvidence: &hitchance.Input{Status: status, Body: frame, Header: resp.Header.Clone()}}, nil
+						upstreamEvidence: &upstreamEvidence{Status: status, Body: frame, Header: resp.Header.Clone()}}, nil
 				}
 				return nil, err
 			}
@@ -241,6 +333,7 @@ func (p *Proxy) forwardOnceWithKey(up *config.Upstream, typ, prefix string, r *h
 			fr.header.Set("Content-Type", "text/event-stream")
 			copyHeader(w.Header(), fr.header)
 			w.WriteHeader(fr.status)
+			fr.startGuard.accept()
 			fr.committed = true
 		}
 		if capture != nil {

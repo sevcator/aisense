@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -91,7 +92,7 @@ func TestVariantSettingsPartialAndDashboardMatrix(t *testing.T) {
 		for _, payload := range []string{`{"models":{}}`, `{"usage":{"enabled":true}}`} {
 			res := httptest.NewRecorder()
 			s.saveSettings(res, httptest.NewRequest("POST", "/", strings.NewReader(payload)))
-			if res.Code != 200 || cfg.Get().Models.VariantOptions() != before {
+			if res.Code != 200 || !cfg.Get().Models.VariantOptions().Equal(before) {
 				t.Fatalf("partial save %s: %s", payload, res.Body.String())
 			}
 		}
@@ -100,6 +101,26 @@ func TestVariantSettingsPartialAndDashboardMatrix(t *testing.T) {
 		after := cfg.Get().Models.VariantOptions()
 		if res.Code != 200 || !after.Fast || after.Reasoning != before.Reasoning || after.Other != before.Other {
 			t.Fatal("fast-only save reset other controls")
+		}
+	}
+}
+
+func TestSaveSettingsConfiguresTextMatchPercentage(t *testing.T) {
+	s, cfg := testServer(t)
+	for _, tc := range []struct {
+		value int
+		want  int
+		code  int
+	}{
+		{value: 90, want: 90, code: 200},
+		{value: 89, want: 90, code: 400},
+		{value: 101, want: 90, code: 400},
+	} {
+		body := `{"models":{"text_match_percentage":` + strconv.Itoa(tc.value) + `}}`
+		res := httptest.NewRecorder()
+		s.saveSettings(res, httptest.NewRequest("POST", "/", strings.NewReader(body)))
+		if res.Code != tc.code || cfg.Get().Models.EffectiveTextMatchPercentage() != tc.want {
+			t.Fatalf("value %d returned %d and saved %d: %s", tc.value, res.Code, cfg.Get().Models.EffectiveTextMatchPercentage(), res.Body.String())
 		}
 	}
 }

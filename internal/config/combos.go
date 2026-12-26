@@ -3,22 +3,31 @@ package config
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"aisense/internal/modelalias"
 )
 
 // ModelCombo is a model name the user invents. A request for the combo walks
-// its models in order and answers with the first one an upstream can serve, so
-// the next model takes over as soon as one becomes unavailable.
+// its enabled models in order and answers with the first one an upstream can
+// serve, so the next model takes over as soon as one becomes unavailable.
 type ModelCombo struct {
-	Name   string   `json:"name"`
-	Models []string `json:"models"`
+	Name           string   `json:"name"`
+	Models         []string `json:"models"`
+	DisabledModels []string `json:"disabled_models,omitempty"`
+	// AutoRefreshTier optionally links this combo to a built-in auto-model
+	// tier ("auto-best", "auto-cheap", or "free") so its model list is
+	// periodically refreshed when updated benchmark/pricing data arrives.
+	AutoRefreshTier  string    `json:"auto_refresh_tier,omitempty"`
+	AutoRefreshLimit int       `json:"auto_refresh_limit,omitempty"`
+	LastRefreshedAt  time.Time `json:"last_refreshed_at,omitempty"`
 }
 
 const (
-	maxCombos      = 64
-	maxComboModels = 32
-	maxComboName   = 80
+	maxCombos               = 64
+	maxComboModels          = 256
+	maxComboName            = 80
+	DefaultComboRefreshCap  = 25
 )
 
 func cloneCombos(combos []*ModelCombo) []*ModelCombo {
@@ -32,6 +41,7 @@ func cloneCombos(combos []*ModelCombo) []*ModelCombo {
 		}
 		copied := *combo
 		copied.Models = append([]string(nil), combo.Models...)
+		copied.DisabledModels = append([]string(nil), combo.DisabledModels...)
 		out = append(out, &copied)
 	}
 	return out
@@ -47,7 +57,12 @@ func NormalizeCombos(combos []*ModelCombo) []*ModelCombo {
 		}
 		combo.Name = strings.TrimSpace(combo.Name)
 		combo.Models = normalizeComboModels(combo.Models)
-		if combo.Name == "" && len(combo.Models) == 0 {
+		combo.DisabledModels = normalizeComboModels(combo.DisabledModels)
+		combo.AutoRefreshTier = strings.ToLower(strings.TrimSpace(combo.AutoRefreshTier))
+		if combo.AutoRefreshLimit < 0 {
+			combo.AutoRefreshLimit = 0
+		}
+		if combo.Name == "" && len(combo.Models) == 0 && combo.AutoRefreshTier == "" {
 			continue
 		}
 		out = append(out, combo)
@@ -69,6 +84,42 @@ func normalizeComboModels(models []string) []string {
 	return out
 }
 
+// IsModelDisabled reports whether model is currently disabled in this combo.
+func (c *ModelCombo) IsModelDisabled(model string) bool {
+	if c == nil {
+		return false
+	}
+	target := strings.ToLower(strings.TrimSpace(model))
+	for _, d := range c.DisabledModels {
+		if strings.ToLower(strings.TrimSpace(d)) == target {
+			return true
+		}
+	}
+	return false
+}
+
+// EnabledModels returns the combo's models excluding any disabled models,
+// preserving the user's order.
+func (c *ModelCombo) EnabledModels() []string {
+	if c == nil || len(c.Models) == 0 {
+		return nil
+	}
+	if len(c.DisabledModels) == 0 {
+		return append([]string(nil), c.Models...)
+	}
+	disabled := make(map[string]bool, len(c.DisabledModels))
+	for _, d := range c.DisabledModels {
+		disabled[strings.ToLower(strings.TrimSpace(d))] = true
+	}
+	out := make([]string, 0, len(c.Models))
+	for _, m := range c.Models {
+		if !disabled[strings.ToLower(strings.TrimSpace(m))] {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
 // ValidateCombos keeps combo names usable as model names: present, unique,
 // free of separators, and never standing for another combo.
 func ValidateCombos(combos []*ModelCombo) error {
@@ -85,6 +136,7 @@ func ValidateCombos(combos []*ModelCombo) error {
 		if name != "" {
 			where = fmt.Sprintf("combos[%d] (%s)", i+1, name)
 		}
+		tier := strings.ToLower(strings.TrimSpace(combo.AutoRefreshTier))
 		switch {
 		case name == "":
 			return fmt.Errorf("%s: name is required", where)
@@ -95,8 +147,12 @@ func ValidateCombos(combos []*ModelCombo) error {
 		case modelalias.IsMetaName(name):
 			return fmt.Errorf("%s: %s is a reserved model name", where, name)
 		case modelalias.IsTierName(name):
-			return fmt.Errorf("%s: %s is a reserved price-tier router name", where, name)
-		case len(combo.Models) == 0:
+			return fmt.Errorf("%s: %s is a reserved auto-model router name", where, name)
+		case tier != "" && !modelalias.IsTierName(tier):
+			return fmt.Errorf("%s: auto_refresh_tier must be auto-best, auto-cheap, or free", where)
+		case combo.AutoRefreshLimit < 0 || combo.AutoRefreshLimit > maxComboModels:
+			return fmt.Errorf("%s: auto_refresh_limit must be 0..%d", where, maxComboModels)
+		case len(combo.Models) == 0 && tier == "":
 			return fmt.Errorf("%s: add at least one model", where)
 		case len(combo.Models) > maxComboModels:
 			return fmt.Errorf("%s: at most %d models", where, maxComboModels)
@@ -115,8 +171,9 @@ func ValidateCombos(combos []*ModelCombo) error {
 	return nil
 }
 
-// ComboModels returns the models a combo name stands for, in the order they
-// should be tried. It returns nil for every name that is not a combo.
+// ComboModels returns the enabled models a combo name stands for, in the order
+// they should be tried. It returns nil for every name that is not a combo or
+// has no enabled models.
 func (c *Config) ComboModels(name string) []string {
 	name = strings.TrimSpace(name)
 	if name == "" || c == nil {
@@ -124,20 +181,25 @@ func (c *Config) ComboModels(name string) []string {
 	}
 	for _, combo := range c.Combos {
 		if strings.EqualFold(strings.TrimSpace(combo.Name), name) {
-			return append([]string(nil), combo.Models...)
+			enabled := combo.EnabledModels()
+			if len(enabled) == 0 {
+				return nil
+			}
+			return enabled
 		}
 	}
 	return nil
 }
 
-// ComboNames lists the combo names, for the model list clients are shown.
+// ComboNames lists the combo names that have at least one enabled model, for
+// the model list clients are shown.
 func (c *Config) ComboNames() []string {
 	if c == nil {
 		return nil
 	}
 	out := make([]string, 0, len(c.Combos))
 	for _, combo := range c.Combos {
-		if name := strings.TrimSpace(combo.Name); name != "" && len(combo.Models) > 0 {
+		if name := strings.TrimSpace(combo.Name); name != "" && len(combo.EnabledModels()) > 0 {
 			out = append(out, name)
 		}
 	}

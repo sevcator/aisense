@@ -9,24 +9,24 @@ import (
 	"testing"
 )
 
-// The sealing key is cached for the process; tests that change where the key
-// lives start from a clean slate.
+// The sealing keys are cached per key-file identity; tests that want a clean
+// cache reset both maps.
 func resetKeys(t *testing.T) {
 	t.Helper()
 	keyMu.Lock()
-	sealKey, sealWrapped = nil, nil
+	sealCache = map[string]cachedSeal{}
 	keyMu.Unlock()
 	openedKeys = sync.Map{}
 	t.Cleanup(func() {
 		keyMu.Lock()
-		sealKey, sealWrapped = nil, nil
+		sealCache = map[string]cachedSeal{}
 		keyMu.Unlock()
 		openedKeys = sync.Map{}
 	})
 }
 
-// The key file is how every system other than Windows protects the data key,
-// and how any system does it when the key is given a home of its own.
+// Every OS uses the portable key file format so sealed vaults can move freely
+// between Windows, Linux, macOS, BSD, and containers.
 func TestKeyFileSealsAndOpensOnEverySystem(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "vault.key")
 	t.Setenv(KeyPathEnv, path)
@@ -40,9 +40,8 @@ func TestKeyFileSealsAndOpensOnEverySystem(t *testing.T) {
 	if bytes.Contains(sealed, []byte("sk-secret-value")) {
 		t.Fatal("the secret is readable in the sealed file")
 	}
-	// The wrapped key must say it came from the key file, not from DPAPI.
 	if tag := sealed[len(magic)+4]; tag != tagKeyFile {
-		t.Fatalf("wrapped with method %d, want the key file", tag)
+		t.Fatalf("wrapped with method %d, want the portable key file", tag)
 	}
 	if key, err := os.ReadFile(path); err != nil || len(key) != keySize {
 		t.Fatalf("key file: %d bytes, err=%v", len(key), err)
@@ -51,11 +50,44 @@ func TestKeyFileSealsAndOpensOnEverySystem(t *testing.T) {
 	if err != nil || !bytes.Equal(opened, plain) {
 		t.Fatalf("round trip: %v", err)
 	}
-	// Another machine, with its own key file, cannot read it.
 	other := filepath.Join(t.TempDir(), "vault.key")
 	t.Setenv(KeyPathEnv, other)
 	resetKeys(t)
 	if _, err := Open(sealed); err == nil || !strings.Contains(err.Error(), "different key") {
 		t.Fatalf("a foreign key file opened the file: %v", err)
+	}
+}
+
+// SealInDir keeps vault.key directly beside the config so moving the directory
+// to another operating system or machine requires no OS-specific keystore.
+func TestSealInDirIsPortableAcrossDirectories(t *testing.T) {
+	t.Setenv(KeyPathEnv, "")
+	resetKeys(t)
+
+	dirA := t.TempDir()
+	plain := []byte(`{"api_keys":[{"key":"sk-portable"}]}`)
+	sealed, err := SealInDir(dirA, plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tag := sealed[len(magic)+4]; tag != tagKeyFile {
+		t.Fatalf("wrapped with method %d, want %d", tag, tagKeyFile)
+	}
+	keyData, err := os.ReadFile(filepath.Join(dirA, "vault.key"))
+	if err != nil || len(keyData) != keySize {
+		t.Fatalf("dirA vault.key: len=%d err=%v", len(keyData), err)
+	}
+	// Copying the sealed blob + vault.key into a brand new directory opens cleanly.
+	dirB := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dirB, "vault.key"), keyData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resetKeys(t)
+	opened, err := OpenInDir(dirB, sealed)
+	if err != nil || !bytes.Equal(opened, plain) {
+		t.Fatalf("copied directory failed to open: %v", err)
+	}
+	if NeedsMigration(dirB, sealed) {
+		t.Fatal("fresh portable vault should not report NeedsMigration")
 	}
 }

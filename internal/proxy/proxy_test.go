@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -16,8 +15,6 @@ import (
 	"time"
 
 	"aisense/internal/config"
-	"aisense/internal/debuglog"
-	"aisense/internal/hitchance"
 	"aisense/internal/modelalias"
 	"aisense/internal/store"
 )
@@ -54,7 +51,7 @@ func TestAPIKeyAppliedToUpstreamRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer usage.Close()
-	gateway := New(manager, usage, nil)
+	gateway := New(manager, usage)
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"test-model","messages":[]}`))
 	req.Header.Set("Authorization", "Bearer gateway-key")
 	req.Header.Set("Content-Type", "application/json")
@@ -66,7 +63,7 @@ func TestAPIKeyAppliedToUpstreamRequests(t *testing.T) {
 	}
 }
 
-func TestUpstreamKeyPoolRoundRobin(t *testing.T) {
+func TestUpstreamKeyPoolReusesWorkingCachedCredential(t *testing.T) {
 	var mu sync.Mutex
 	seen := []string{}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -107,7 +104,7 @@ func TestUpstreamKeyPoolRoundRobin(t *testing.T) {
 	mu.Lock()
 	got := strings.Join(seen, ",")
 	mu.Unlock()
-	if got != "one,two,one,two" {
+	if got != "one,one,one,one" {
 		t.Fatalf("rotation = %q", got)
 	}
 }
@@ -131,7 +128,7 @@ func TestUpstreamKeyPoolRetriesAndCoolsDownKeyFailures(t *testing.T) {
 	dir := t.TempDir()
 	manager, _ := config.Load(filepath.Join(dir, "config.json"))
 	_ = manager.Update(func(c *config.Config) error {
-		c.Hitchance.RetryCycles = 1
+
 		c.APIKeys = []*config.APIKey{{ID: "client", Key: "gateway-key", Enabled: true}}
 		c.Upstreams = []*config.Upstream{{ID: "up", Enabled: true, Priority: 1, Type: "openai", BaseURL: upstream.URL, Models: []string{"model"}, AuthMode: "swap", APIKeys: []string{"bad", "good"}}}
 		return nil
@@ -157,48 +154,7 @@ func TestUpstreamKeyPoolRetriesAndCoolsDownKeyFailures(t *testing.T) {
 	}
 }
 
-func TestAttemptsFeedHitChancePerEndpointAndKey(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ") == "limited" {
-			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = w.Write([]byte(`{"error":{"message":"rate limit reached"}}`))
-			return
-		}
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
-	}))
-	defer upstream.Close()
-
-	dir := t.TempDir()
-	manager, _ := config.Load(filepath.Join(dir, "config.json"))
-	_ = manager.Update(func(c *config.Config) error {
-		c.Hitchance.RetryCycles = 1
-		c.APIKeys = []*config.APIKey{{ID: "client", Key: "gateway-key", Enabled: true}}
-		c.Upstreams = []*config.Upstream{{ID: "up", Enabled: true, Priority: 1, Type: "openai", BaseURL: upstream.URL, Models: []string{"model"}, AuthMode: "swap", APIKeys: []string{"limited", "good"}}}
-		return nil
-	})
-	usage, _ := store.New(filepath.Join(dir, "usage.json"))
-	defer usage.Close()
-	gateway := New(manager, usage)
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"model","messages":[]}`))
-	req.Header.Set("Authorization", "Bearer gateway-key")
-	res := httptest.NewRecorder()
-	gateway.ServeOpenAI(res, req)
-	if res.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", res.Code, res.Body.String())
-	}
-	endpoint, keys := gateway.Health.HitRates(manager.Get().Upstreams[0])
-	if endpoint.Attempts != 2 || endpoint.Chance != 0.5 {
-		t.Fatalf("API base = %+v", endpoint)
-	}
-	if limited := keys[config.KeyFingerprint("limited")]; limited.Attempts != 1 || limited.Chance != 0 {
-		t.Fatalf("limited key = %+v", limited)
-	}
-	if good := keys[config.KeyFingerprint("good")]; good.Attempts != 1 || good.Chance != 1 {
-		t.Fatalf("good key = %+v", good)
-	}
-}
-
-func TestUpstreamKeyPoolDoesNotRetryServerFailures(t *testing.T) {
+func TestUpstreamKeyPoolRetriesServerFailuresAcrossKeysAndCycles(t *testing.T) {
 	var calls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -208,7 +164,7 @@ func TestUpstreamKeyPoolDoesNotRetryServerFailures(t *testing.T) {
 	dir := t.TempDir()
 	manager, _ := config.Load(filepath.Join(dir, "config.json"))
 	_ = manager.Update(func(c *config.Config) error {
-		c.Hitchance.RetryCycles = 1
+		c.Routing.RequestStartTimeoutSeconds = 0
 		c.APIKeys = []*config.APIKey{{ID: "client", Key: "gateway-key", Enabled: true}}
 		c.Upstreams = []*config.Upstream{{ID: "up", Enabled: true, Priority: 1, Type: "openai", BaseURL: upstream.URL, Models: []string{"model"}, AuthMode: "swap", APIKeys: []string{"one", "two"}}}
 		return nil
@@ -220,8 +176,8 @@ func TestUpstreamKeyPoolDoesNotRetryServerFailures(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer gateway-key")
 	res := httptest.NewRecorder()
 	gateway.ServeOpenAI(res, req)
-	if calls.Load() != 1 {
-		t.Fatalf("server failure tried %d keys, want 1", calls.Load())
+	if calls.Load() != 2*fallbackRoutingCycles {
+		t.Fatalf("server failure tried %d keys, want two per cycle", calls.Load())
 	}
 }
 
@@ -233,7 +189,7 @@ func TestUpstreamKeyPoolSelectionIsConcurrentSafe(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if got := p.upstreamKeyOrder(up, "", false); len(got) != 3 {
+			if got := p.upstreamKeyOrder(up, ""); len(got) != 3 {
 				t.Errorf("key order length = %d", len(got))
 			}
 		}()
@@ -242,7 +198,7 @@ func TestUpstreamKeyPoolSelectionIsConcurrentSafe(t *testing.T) {
 }
 
 func TestUpstreamKeyPoolHonorsRetryAfter(t *testing.T) {
-	p := hitchanceProxy(t, "http://synthetic.invalid", []string{"limited", "healthy"})
+	p := credentialProxy(t, "http://synthetic.invalid", []string{"limited", "healthy"})
 	up := p.Cfg.Get().Upstreams[0]
 	p.markUpstreamKeyFailure(up, "limited", http.StatusTooManyRequests, http.Header{"Retry-After": []string{"120"}})
 	p.upstreamKeyMu.Lock()
@@ -251,7 +207,7 @@ func TestUpstreamKeyPoolHonorsRetryAfter(t *testing.T) {
 	if remaining < 119*time.Second || remaining > 121*time.Second {
 		t.Fatalf("Retry-After cooldown = %v", remaining)
 	}
-	if got := strings.Join(p.upstreamKeyOrder(up, "", false), ","); got != "healthy" {
+	if got := strings.Join(p.upstreamKeyOrder(up, ""), ","); got != "healthy" {
 		t.Fatalf("cooled key remained selectable: %q", got)
 	}
 }
@@ -645,7 +601,7 @@ func TestModelAliasFailureClearsStickiness(t *testing.T) {
 	dir := t.TempDir()
 	manager, _ := config.Load(filepath.Join(dir, "config.json"))
 	_ = manager.Update(func(c *config.Config) error {
-		c.Hitchance.RetryCycles = 1
+
 		c.APIKeys = []*config.APIKey{{ID: "client", Key: "gw", Enabled: true}}
 		c.Upstreams = []*config.Upstream{{
 			ID: "up", Enabled: true, Priority: 1, Type: "openai", BaseURL: upstream.URL,
@@ -670,9 +626,6 @@ func TestModelAliasFailureClearsStickiness(t *testing.T) {
 
 	// Round 2: only plain "glm-5.2" now works; prefixed "aug/glm-5.2" still fails.
 	// Cooldowns remain hard gates; recovery requires expiry or an explicit reset.
-	if err := manager.Update(func(c *config.Config) error { c.Upstreams[0].HitchanceState = nil; return nil }); err != nil {
-		t.Fatal(err)
-	}
 	gw.Health.Reset(manager.Get().Upstreams[0])
 	serveGood.Store(true)
 	req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`))
@@ -752,7 +705,7 @@ func TestAnthropicModelAliasRetryRewritesRawModelAndUsesAPIKey(t *testing.T) {
 	}
 }
 
-func TestModelAliasDoesNotRetryGenericServerFailure(t *testing.T) {
+func TestModelAliasDoesNotRetryGenericServerFailureWithinCycle(t *testing.T) {
 	var calls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -762,7 +715,7 @@ func TestModelAliasDoesNotRetryGenericServerFailure(t *testing.T) {
 	dir := t.TempDir()
 	manager, _ := config.Load(filepath.Join(dir, "config.json"))
 	_ = manager.Update(func(c *config.Config) error {
-		c.Hitchance.RetryCycles = 1
+		c.Routing.RequestStartTimeoutSeconds = 0
 		c.APIKeys = []*config.APIKey{{ID: "client", Key: "gateway", Enabled: true}}
 		c.Upstreams = []*config.Upstream{{ID: "up", Enabled: true, Priority: 1, Type: "openai", BaseURL: upstream.URL, Models: []string{"glm-5.2", "aug/glm-5.2"}, AuthMode: "none"}}
 		return nil
@@ -774,150 +727,8 @@ func TestModelAliasDoesNotRetryGenericServerFailure(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer gateway")
 	res := httptest.NewRecorder()
 	gateway.ServeOpenAI(res, req)
-	if calls.Load() != 1 {
-		t.Fatalf("generic server failure tried %d aliases", calls.Load())
-	}
-}
-
-func TestRetryCyclesNeverBypassCoolingUpstreams(t *testing.T) {
-	var firstCalls, secondCalls atomic.Int32
-	failed := func(counter *atomic.Int32) *httptest.Server {
-		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			counter.Add(1)
-			http.Error(w, "unavailable", http.StatusServiceUnavailable)
-		}))
-	}
-	first, second := failed(&firstCalls), failed(&secondCalls)
-	defer first.Close()
-	defer second.Close()
-	dir := t.TempDir()
-	manager, _ := config.Load(filepath.Join(dir, "config.json"))
-	_ = manager.Update(func(c *config.Config) error {
-		c.Hitchance.RetryCycles = 2
-		c.APIKeys = []*config.APIKey{{ID: "client", Key: "gateway", Enabled: true}}
-		c.Upstreams = []*config.Upstream{
-			{ID: "first", Enabled: true, Priority: 1, Type: "openai", BaseURL: first.URL, Models: []string{"model"}, AuthMode: "none"},
-			{ID: "second", Enabled: true, Priority: 1, Type: "openai", BaseURL: second.URL, Models: []string{"model"}, AuthMode: "none"},
-		}
-		return nil
-	})
-	usage, _ := store.New(filepath.Join(dir, "usage.json"))
-	defer usage.Close()
-	gateway := New(manager, usage)
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"model","messages":[]}`))
-	req.Header.Set("Authorization", "Bearer gateway")
-	res := httptest.NewRecorder()
-	gateway.ServeOpenAI(res, req)
-	if res.Code != http.StatusServiceUnavailable || firstCalls.Load() != 1 || secondCalls.Load() != 1 {
-		t.Fatalf("status=%d calls=%d,%d body=%s", res.Code, firstCalls.Load(), secondCalls.Load(), res.Body.String())
-	}
-}
-
-func TestRetryCycleLimitAndHitchanceDisabled(t *testing.T) {
-	t.Run("ten cycles cannot bypass active cooldown", func(t *testing.T) {
-		var calls atomic.Int32
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			calls.Add(1)
-			http.Error(w, "unavailable", http.StatusServiceUnavailable)
-		}))
-		defer upstream.Close()
-		dir := t.TempDir()
-		manager, _ := config.Load(filepath.Join(dir, "config.json"))
-		_ = manager.Update(func(c *config.Config) error {
-			c.Hitchance.RetryCycles = 10
-			c.APIKeys = []*config.APIKey{{ID: "client", Key: "gateway", Enabled: true}}
-			c.Upstreams = []*config.Upstream{{ID: "up", Enabled: true, Type: "openai", BaseURL: upstream.URL, Models: []string{"model"}, AuthMode: "none"}}
-			return nil
-		})
-		usage, _ := store.New(filepath.Join(dir, "usage.json"))
-		defer usage.Close()
-		gateway := New(manager, usage)
-		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"model","messages":[]}`))
-		req.Header.Set("Authorization", "Bearer gateway")
-		gateway.ServeOpenAI(httptest.NewRecorder(), req)
-		if calls.Load() != 1 {
-			t.Fatalf("calls = %d, want 1 under active cooldown", calls.Load())
-		}
-	})
-
-	t.Run("disabled policy disables cycling and retries", func(t *testing.T) {
-		var firstCalls, secondCalls atomic.Int32
-		first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			firstCalls.Add(1)
-			http.Error(w, "unavailable", http.StatusServiceUnavailable)
-		}))
-		defer first.Close()
-		second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			secondCalls.Add(1)
-			_, _ = w.Write([]byte(`{"choices":[]}`))
-		}))
-		defer second.Close()
-		dir := t.TempDir()
-		manager, _ := config.Load(filepath.Join(dir, "config.json"))
-		_ = manager.Update(func(c *config.Config) error {
-			c.Hitchance.Enabled = false
-			c.Hitchance.RetryCycles = 10
-			c.APIKeys = []*config.APIKey{{ID: "client", Key: "gateway", Enabled: true}}
-			c.Upstreams = []*config.Upstream{
-				{ID: "first", Enabled: true, Priority: 1, Type: "openai", BaseURL: first.URL, Models: []string{"model"}, AuthMode: "none"},
-				{ID: "second", Enabled: true, Priority: 2, Type: "openai", BaseURL: second.URL, Models: []string{"model"}, AuthMode: "none"},
-			}
-			return nil
-		})
-		usage, _ := store.New(filepath.Join(dir, "usage.json"))
-		defer usage.Close()
-		gateway := New(manager, usage)
-		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"model","messages":[]}`))
-		req.Header.Set("Authorization", "Bearer gateway")
-		res := httptest.NewRecorder()
-		gateway.ServeOpenAI(res, req)
-		if res.Code != http.StatusServiceUnavailable || firstCalls.Load() != 1 || secondCalls.Load() != 0 {
-			t.Fatalf("status=%d calls=%d,%d", res.Code, firstCalls.Load(), secondCalls.Load())
-		}
-	})
-}
-
-func TestExhaustedAuthAndRateLimitKeepScopedHealth(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		status     int
-		retryAfter string
-		minimum    time.Duration
-	}{{"unauthorized", 401, "", 4 * time.Minute}, {"forbidden", 403, "", 4 * time.Minute}, {"rate limited", 429, "2", time.Second}} {
-		t.Run(tc.name, func(t *testing.T) {
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if tc.retryAfter != "" {
-					w.Header().Set("Retry-After", tc.retryAfter)
-				}
-				w.WriteHeader(tc.status)
-				_, _ = w.Write([]byte(`{"error":{"message":"request rejected"}}`))
-			}))
-			defer upstream.Close()
-			dir := t.TempDir()
-			manager, _ := config.Load(filepath.Join(dir, "config.json"))
-			_ = manager.Update(func(c *config.Config) error {
-				c.Hitchance.RetryCycles = 1
-				c.Hitchance.CoolingRetrySeconds = 0 // this test is about the recorded rest, not the wait
-				c.APIKeys = []*config.APIKey{{ID: "client", Key: "gateway", Enabled: true}}
-				c.Upstreams = []*config.Upstream{{ID: "up", Enabled: true, Type: "openai", BaseURL: upstream.URL, Models: []string{"model"}, AuthMode: "swap", APIKeys: []string{"synthetic-key"}}}
-				return nil
-			})
-			usage, _ := store.New(filepath.Join(dir, "usage.json"))
-			defer usage.Close()
-			gateway := New(manager, usage)
-			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"model","messages":[]}`))
-			req.Header.Set("Authorization", "Bearer gateway")
-			gateway.ServeOpenAI(httptest.NewRecorder(), req)
-			record := gateway.Health.Snapshot(manager.Get().Upstreams)[0]
-			up := manager.Get().Upstreams[0]
-			state := up.HitchanceState[config.HitchanceTarget("key", "synthetic-key", "model")]
-			if time.Until(state.Until) < tc.minimum || record.CooldownUntil != nil {
-				t.Fatalf("scoped failure widened or lost: state=%+v runtime=%+v", state, record)
-			}
-			if _, ok := up.HitchanceState["endpoint"]; ok {
-				t.Fatal("key failure widened to endpoint")
-			}
-		})
+	if calls.Load() != fallbackRoutingCycles {
+		t.Fatalf("generic server failure tried %d aliases, want one per cycle", calls.Load())
 	}
 }
 
@@ -936,8 +747,8 @@ func TestResponseStartTimeoutFailsOverButDoesNotStopActiveStream(t *testing.T) {
 	dir := t.TempDir()
 	manager, _ := config.Load(filepath.Join(dir, "config.json"))
 	_ = manager.Update(func(c *config.Config) error {
-		c.Hitchance.RetryCycles = 1
-		c.Hitchance.ResponseStartTimeoutSeconds = 1
+
+		c.Routing.ResponseStartTimeoutSeconds = 1
 		c.APIKeys = []*config.APIKey{{ID: "client", Key: "gateway", Enabled: true}}
 		c.Upstreams = []*config.Upstream{
 			{ID: "slow", Enabled: true, Priority: 1, Type: "openai", BaseURL: slow.URL, Models: []string{"model"}, AuthMode: "none"},
@@ -957,7 +768,7 @@ func TestResponseStartTimeoutFailsOverButDoesNotStopActiveStream(t *testing.T) {
 		t.Fatalf("timeout failover status=%d duration=%v body=%s", res.Code, time.Since(started), res.Body.String())
 	}
 	health := gateway.Health.Snapshot(manager.Get().Upstreams)
-	if health[0].Status != "unavailable" {
+	if health[0].Status != "degraded" || health[0].CooldownUntil != nil || len(health[0].UnavailableModels) != 1 || health[0].UnavailableModels[0].Model != "model" {
 		t.Fatalf("slow health = %#v", health[0])
 	}
 
@@ -1032,7 +843,7 @@ func TestLogicalErrorEnvelopeFailsOverBeforeResponseCommit(t *testing.T) {
 			dir := t.TempDir()
 			manager, _ := config.Load(filepath.Join(dir, "config.json"))
 			_ = manager.Update(func(c *config.Config) error {
-				c.Hitchance.RetryCycles = 1
+
 				c.APIKeys = []*config.APIKey{{ID: "client", Key: "gateway", Enabled: true}}
 				c.Upstreams = []*config.Upstream{
 					{ID: "false-200", Enabled: true, Priority: 1, Type: "openai", BaseURL: first.URL, Models: []string{"testmodel"}, AuthMode: "none"},
@@ -1103,7 +914,7 @@ func TestClientCancellationStopsCyclesWithoutPenalizingHealth(t *testing.T) {
 	dir := t.TempDir()
 	manager, _ := config.Load(filepath.Join(dir, "config.json"))
 	_ = manager.Update(func(c *config.Config) error {
-		c.Hitchance.RetryCycles = 10
+
 		c.APIKeys = []*config.APIKey{{ID: "client", Key: "gateway", Enabled: true}}
 		c.Upstreams = []*config.Upstream{
 			{ID: "first", Enabled: true, Priority: 1, Type: "openai", BaseURL: first.URL, Models: []string{"model"}, AuthMode: "none"},
@@ -1180,7 +991,7 @@ func TestModelAliasExhaustionFailsOverToNextUpstream(t *testing.T) {
 		t.Fatalf("first calls=%d second model=%q", firstCalls.Load(), secondModel)
 	}
 	health := gateway.Health.Snapshot(manager.Get().Upstreams)
-	if health[0].CooldownUntil != nil || len(manager.Get().Upstreams[0].HitchanceState) == 0 || health[1].Status != "available" {
+	if health[0].CooldownUntil != nil || health[0].Status != "degraded" || health[1].Status != "available" {
 		t.Fatalf("model-scoped health = %#v", health)
 	}
 }
@@ -1201,7 +1012,7 @@ func TestModelAliasAttemptsAreBoundedAcrossThinkingPasses(t *testing.T) {
 	dir := t.TempDir()
 	manager, _ := config.Load(filepath.Join(dir, "config.json"))
 	_ = manager.Update(func(c *config.Config) error {
-		c.Hitchance.RetryCycles = 1
+
 		c.APIKeys = []*config.APIKey{{ID: "client", Key: "gateway", Enabled: true}}
 		c.Upstreams = []*config.Upstream{{ID: "up", Enabled: true, Type: "openai", BaseURL: upstream.URL, Models: rawModels, AuthMode: "none"}}
 		return nil
@@ -1215,67 +1026,6 @@ func TestModelAliasAttemptsAreBoundedAcrossThinkingPasses(t *testing.T) {
 	gateway.ServeOpenAI(res, req)
 	if calls.Load() != modelalias.MaxCandidates {
 		t.Fatalf("alias attempts = %d, want %d", calls.Load(), modelalias.MaxCandidates)
-	}
-}
-
-func TestDebugTraceCapturesLifecycleAndRedactsSecrets(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Set-Cookie", "upstream-cookie=secret")
-		_, _ = w.Write([]byte(`{"answer":"visible-response","access_token":"response-secret"}`))
-	}))
-	defer upstream.Close()
-
-	dir := t.TempDir()
-	manager, err := config.Load(filepath.Join(dir, "config.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := manager.Update(func(c *config.Config) error {
-		c.APIKeys = []*config.APIKey{{ID: "key-id", Key: "gateway-secret", Enabled: true}}
-		c.Upstreams = []*config.Upstream{{ID: "upstream-id", Enabled: true, Priority: 1, Type: "openai", BaseURL: upstream.URL, Models: []string{"debug-model"}, AuthMode: "swap", APIKeys: []string{"upstream-cookie=secret"}}}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	usage, err := store.New(filepath.Join(dir, "usage.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer usage.Close()
-	logPath := filepath.Join(dir, "trace.jsonl")
-	trace, err := debuglog.New(logPath, 1<<20, 2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	gateway := New(manager, usage, trace)
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions?code=query-secret", strings.NewReader(`{"model":"debug-model","messages":[{"content":"visible-request"}],"api_key":"body-secret"}`))
-	req.Header.Set("Authorization", "Bearer gateway-secret")
-	req.Header.Set("Content-Type", "application/json")
-	res := httptest.NewRecorder()
-	gateway.ServeOpenAI(res, req)
-	if err := trace.Close(); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := string(raw)
-	for _, event := range []string{"request.received", "route.candidates", "attempt.start", "upstream.request", "upstream.response", "client.response_chunk", "request.complete"} {
-		if !strings.Contains(text, `"event":"`+event+`"`) {
-			t.Fatalf("missing event %q in trace: %s", event, text)
-		}
-	}
-	for _, visible := range []string{"debug-model", "visible-request", "visible-response", "upstream-id", "key-id"} {
-		if !strings.Contains(text, visible) {
-			t.Fatalf("trace missing %q: %s", visible, text)
-		}
-	}
-	for _, secret := range []string{"gateway-secret", "provider-cookie=secret", "query-secret", "body-secret", "response-secret", "upstream-cookie=secret"} {
-		if strings.Contains(text, secret) {
-			t.Fatalf("trace leaked %q: %s", secret, text)
-		}
 	}
 }
 
@@ -1304,7 +1054,6 @@ func TestModelAliasFailsOverOn410GoneEOL(t *testing.T) {
 	dir := t.TempDir()
 	manager, _ := config.Load(filepath.Join(dir, "config.json"))
 	_ = manager.Update(func(c *config.Config) error {
-		c.Hitchance.Rules = append([]hitchance.Rule{{ID: "model-eol", StatusCodes: []int{410}, Messages: []string{"end of life"}, Category: "model", Action: "demote", Scope: "model", CooldownSeconds: 300}}, c.Hitchance.Rules...)
 		c.APIKeys = []*config.APIKey{{ID: "client", Key: "gateway", Enabled: true}}
 		c.Upstreams = []*config.Upstream{
 			{ID: "nvidia-nim", Enabled: true, Priority: 1, Type: "openai", BaseURL: first.URL, Models: []string{"deepseek-ai/deepseek-v4-pro"}, AuthMode: "none"},
@@ -1331,54 +1080,8 @@ func TestModelAliasFailsOverOn410GoneEOL(t *testing.T) {
 		t.Fatalf("second upstream model = %q, want deepseek-v4-pro", secondModel)
 	}
 	health := gateway.Health.Snapshot(manager.Get().Upstreams)
-	if health[0].CooldownUntil != nil || len(manager.Get().Upstreams[0].HitchanceState) == 0 || health[1].Status != "available" {
+	if health[0].CooldownUntil != nil || health[0].Status != "degraded" || health[1].Status != "available" {
 		t.Fatalf("expected first upstream degraded for EOL model, got health = %#v", health)
-	}
-}
-
-func TestHitchanceOnCustomBodyMessage(t *testing.T) {
-	var firstCalls atomic.Int32
-	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		firstCalls.Add(1)
-		// Returns 400 with a custom quota error message
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"error":{"message":"custom low balance diagnostic"}}`))
-	}))
-	defer first.Close()
-
-	var secondCalled atomic.Bool
-	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		secondCalled.Store(true)
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"fallback success"}}]}`))
-	}))
-	defer second.Close()
-
-	dir := t.TempDir()
-	manager, _ := config.Load(filepath.Join(dir, "config.json"))
-	_ = manager.Update(func(c *config.Config) error {
-		c.APIKeys = []*config.APIKey{{ID: "client", Key: "gateway", Enabled: true}}
-		c.Hitchance.Rules = []hitchance.Rule{{ID: "custom-balance", Messages: []string{"custom low balance"}, Category: "quota", Action: "demote", Scope: "key", CooldownSeconds: 60}}
-		c.Upstreams = []*config.Upstream{
-			{ID: "up-1", Enabled: true, Priority: 1, Type: "openai", BaseURL: first.URL, Models: []string{"custom-model"}, AuthMode: "none"},
-			{ID: "up-2", Enabled: true, Priority: 2, Type: "openai", BaseURL: second.URL, Models: []string{"custom-model"}, AuthMode: "none"},
-		}
-		return nil
-	})
-	usage, _ := store.New(filepath.Join(dir, "usage.json"))
-	defer usage.Close()
-	gateway := New(manager, usage)
-
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"custom-model","messages":[]}`))
-	req.Header.Set("Authorization", "Bearer gateway")
-	res := httptest.NewRecorder()
-	gateway.ServeOpenAI(res, req)
-
-	if res.Code != http.StatusOK {
-		t.Fatalf("expected status 200 via failover, got %d body=%s", res.Code, res.Body.String())
-	}
-	if !secondCalled.Load() {
-		t.Fatal("expected second upstream to be called after body message failover")
 	}
 }
 
@@ -1438,7 +1141,7 @@ func TestStickyUpstreamExpiresAfterTTL(t *testing.T) {
 	dir := t.TempDir()
 	manager, _ := config.Load(filepath.Join(dir, "config.json"))
 	_ = manager.Update(func(c *config.Config) error {
-		c.Hitchance.StickyUpstreamTTLHours = 1 // 1 hour TTL
+		c.Routing.StickyUpstreamTTLHours = 1 // 1 hour TTL
 		return nil
 	})
 	usage, _ := store.New(filepath.Join(dir, "usage.json"))
@@ -1475,12 +1178,12 @@ func TestStickyUpstreamExpiresAfterTTL(t *testing.T) {
 	}
 }
 
-func TestCachedUpstreamRoutesTTLPurge(t *testing.T) {
+func TestCachedUpstreamRoutesRetainOldSuccessAndPurgeDetachedOwner(t *testing.T) {
 	dir := t.TempDir()
 	manager, _ := config.Load(filepath.Join(dir, "config.json"))
 	_ = manager.Update(func(c *config.Config) error {
-		c.Hitchance.UpstreamCacheTTLHours = 2 // 2 hours TTL
-		c.Upstreams = []*config.Upstream{{ID: "up-1", Enabled: true, Models: []string{"fresh-model"}}}
+		c.Routing.UpstreamCacheTTLHours = 2 // 2 hours TTL
+		c.Upstreams = []*config.Upstream{{ID: "up-1", Enabled: true, Models: []string{"fresh-model", "old-model"}}}
 		return nil
 	})
 	usage, _ := store.New(filepath.Join(dir, "usage.json"))
@@ -1501,11 +1204,12 @@ func TestCachedUpstreamRoutesTTLPurge(t *testing.T) {
 		Model:      "stale-model",
 		CachedAt:   time.Now().Add(-3 * time.Hour),
 	}
+	gateway.cachedUpstreams["openai:old-model"] = &CachedUpstreamEntry{Type: "openai", UpstreamID: "up-1", Model: "old-model", CachedAt: time.Now().AddDate(-5, 0, 0)}
 	gateway.cachedUpstreamMu.Unlock()
 
 	routes := gateway.CachedUpstreams()
-	if len(routes) != 1 {
-		t.Fatalf("expected exactly 1 fresh route, got %d (%v)", len(routes), routes)
+	if len(routes) != 2 {
+		t.Fatalf("expected recent and historical routes, got %d (%v)", len(routes), routes)
 	}
 	if routes[0].Model != "fresh-model" || routes[0].UpstreamID != "up-1" {
 		t.Fatalf("expected fresh-model from up-1, got %v", routes[0])
@@ -1595,6 +1299,7 @@ func newTestGateway(t *testing.T, mutate func(c *config.Config)) (*Proxy, *confi
 	}
 	if err := manager.Update(func(c *config.Config) error {
 		c.APIKeys = []*config.APIKey{{ID: "key", Key: "gateway-key", Enabled: true}}
+		c.Routing.ParallelUpstreams = 1
 		mutate(c)
 		return nil
 	}); err != nil {

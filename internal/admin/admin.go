@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"embed"
@@ -18,9 +19,9 @@ import (
 	"time"
 
 	"aisense/internal/config"
-	"aisense/internal/debuglog"
-	"aisense/internal/hitchance"
+	"aisense/internal/dubias"
 	"aisense/internal/modelalias"
+	"aisense/internal/pricing"
 	"aisense/internal/protocol"
 	"aisense/internal/routehealth"
 	"aisense/internal/store"
@@ -40,6 +41,7 @@ type ProxyInfo interface {
 type CachedRouteEntry struct {
 	Type           string    `json:"type"`
 	Model          string    `json:"model"`
+	UpstreamModel  string    `json:"upstream_model,omitempty"`
 	UpstreamID     string    `json:"upstream_id"`
 	KeyFingerprint string    `json:"-"`
 	UsedKey        string    `json:"used_key,omitempty"`
@@ -50,26 +52,38 @@ type Server struct {
 	autoDiscovery interface {
 		Refresh(context.Context) ([]string, error)
 	}
-	Cfg     *config.Manager
-	Store   *store.Store
-	UI      []byte // embedded index.html
-	Login   []byte // embedded login.html, supplied by the application
-	FlagsFS embed.FS
-	Debug   *debuglog.Logger // optional full-request trace logger
-	Health  *routehealth.Manager
-	Proxy   ProxyInfo // optional; enables /cached-routes and used_models in /stats
+	Cfg      *config.Manager
+	Store    *store.Store
+	UI       []byte // embedded index.html
+	Login    []byte // embedded login.html, supplied by the application
+	FlagsFS  embed.FS
+	Health   *routehealth.Manager
+	Proxy    ProxyInfo // optional; enables /cached-routes and used_models in /stats
+	Pricing  *pricing.Manager
+	Dubias   *dubias.Manager
+	Shutdown context.CancelFunc
+	// DebugErrors/DebugLast mirror the proxy debug flags for provider traffic
+	// started by admin tests and background model discovery.
+	DebugErrors bool
+	DebugLast   string
 
-	mu               sync.Mutex
-	testMu           sync.Mutex
-	discoveryRun     sync.Mutex
-	discoveryMu      sync.Mutex
-	discoveryWake    chan struct{}
-	discoveryPending map[string]bool
-	discoveryAll     bool
-	discoveryStarted bool
-	discoveryStatus  discoveryProgress
-	authMu           sync.Mutex
-	sessions         map[string]*adminSession
+	mu                sync.Mutex
+	testMu            sync.Mutex
+	discoveryRun      sync.Mutex
+	discoveryMu       sync.Mutex
+	discoveryWake     chan struct{}
+	discoveryPending  map[string]bool
+	discoveryAll      bool
+	discoveryStarted  bool
+	discoveryStatus   discoveryProgress
+	authMu            sync.Mutex
+	sessions          map[string]*adminSession
+	persistedSessions map[string]*adminSession
+	sessionsLoaded    bool
+	authFailures      int
+	authFailedAt      time.Time
+	dubiasScanMu      sync.Mutex
+	dubiasCancel      context.CancelFunc
 }
 
 func (s *Server) healthManager() *routehealth.Manager {
@@ -82,15 +96,8 @@ func (s *Server) healthManager() *routehealth.Manager {
 }
 
 func (s *Server) auth(r *http.Request) bool {
-	if _, ok := s.session(r); ok {
-		return true
-	}
-	cfg := s.Cfg.Get().Server.Admin
-	username, password, ok := r.BasicAuth()
-	if !ok || cfg.TOTPSecret != "" || !strings.HasPrefix(r.URL.Path, "/admin/api/") {
-		return false
-	}
-	return credentialsMatch(cfg, username, password)
+	ok, _ := s.authenticate(r)
+	return ok
 }
 
 func (s *Server) unauthorized(w http.ResponseWriter, api bool) {
@@ -109,12 +116,6 @@ func (s *Server) writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func (s *Server) Handle(w http.ResponseWriter, r *http.Request) {
-	// Never trace arbitrary HTTP payloads or headers: even unrelated routes can
-	// carry cookies, credentials, or UI debug events containing form values.
-	if s.Debug != nil {
-		s.handleDebug(w, r)
-		return
-	}
 	s.handle(w, r)
 }
 
@@ -156,120 +157,11 @@ func (s *Server) writePage(w http.ResponseWriter, content []byte) {
 	_, _ = io.WriteString(w, body)
 }
 
-type adminTraceResponseWriter struct {
-	http.ResponseWriter
-	status int
-	bytes  int64
-}
-
-func (w *adminTraceResponseWriter) WriteHeader(status int) {
-	if w.status != 0 {
-		return
-	}
-	w.status = status
-	w.ResponseWriter.WriteHeader(status)
-}
-
-func (w *adminTraceResponseWriter) Write(body []byte) (int, error) {
-	if w.status == 0 {
-		w.status = http.StatusOK
-	}
-	n, err := w.ResponseWriter.Write(body)
-	w.bytes += int64(n)
-	return n, err
-}
-
-func (w *adminTraceResponseWriter) Flush() {
-	if w.status == 0 {
-		w.status = http.StatusOK
-	}
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
-}
-
-func newAdminTraceID() string {
-	b := make([]byte, 16)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
-}
-
-func adminHandlerName(r *http.Request) string {
-	if r.URL.Path == "/" || r.URL.Path == "/index.html" {
-		return "admin.serveUI"
-	}
-	if r.URL.Path == "/favicon.ico" {
-		return "admin.serveFavicon"
-	}
-	if strings.HasPrefix(r.URL.Path, "/admin/flags/") {
-		return "admin.serveFlag"
-	}
-	path := strings.TrimPrefix(r.URL.Path, "/admin/api/")
-	handlers := map[string]string{
-		http.MethodGet + " state":                      "admin.state",
-		http.MethodGet + " cached-routes":              "admin.cachedRoutes",
-		http.MethodPost + " debug/event":               "admin.debugUIEvent",
-		http.MethodPost + " settings":                  "admin.saveSettings",
-		http.MethodPost + " upstream":                  "admin.upsertUpstream",
-		http.MethodPost + " upstream/import":           "admin.importUpstream",
-		http.MethodPost + " upstream/test-and-add":     "admin.upsertUpstream",
-		http.MethodPost + " upstreams/mass-edit":       "admin.massEditUpstreams",
-		http.MethodPost + " upstreams/refresh-models":  "admin.refreshModelsNow",
-		http.MethodGet + " upstreams/discovery":        "admin.discoveryStatus",
-		http.MethodDelete + " upstream":                "admin.deleteUpstream",
-		http.MethodPost + " upstream/test":             "admin.testUpstream",
-		http.MethodPost + " upstreams/test-all":        "admin.testAllUpstreams",
-		http.MethodPost + " upstreams/test-all/stream": "admin.streamTestAllUpstreams",
-		http.MethodGet + " upstreams/health":           "admin.upstreamHealth",
-		http.MethodPost + " key":                       "admin.upsertKey",
-		http.MethodDelete + " key":                     "admin.deleteKey",
-		http.MethodGet + " usage":                      "admin.usage",
-		http.MethodPost + " stats/clear":               "admin.clearStats",
-		http.MethodGet + " stats":                      "admin.stats",
-		http.MethodPost + " proxies":                   "admin.addProxies",
-		http.MethodDelete + " proxies":                 "admin.deleteProxy",
-		http.MethodPost + " proxies/update":            "admin.updateProxy",
-		http.MethodPost + " proxies/check":             "admin.checkProxies",
-		http.MethodPost + " proxies/public/fetch":      "admin.fetchPublicProxies",
-		http.MethodGet + " proxies/tor/status":         "admin.torStatus",
-	}
-	if name := handlers[r.Method+" "+path]; name != "" {
-		return name
-	}
-	return "admin.notFound"
-}
-
-func (s *Server) handleDebug(w http.ResponseWriter, r *http.Request) {
-	path := strings.TrimPrefix(r.URL.Path, "/admin/api/")
-	if path == "login" || path == "logout" || path == "settings" || path == "state" || path == "debug/event" || strings.HasPrefix(path, "2fa") || strings.HasPrefix(path, "auth") {
-		s.handle(w, r)
-		return
-	}
-	traceID := newAdminTraceID()
-	handler := adminHandlerName(r)
-	s.Debug.Event(traceID, "admin.request", map[string]any{
-		"handler": handler,
-	})
-
-	writer := &adminTraceResponseWriter{ResponseWriter: w}
-	defer func(start time.Time) {
-		status := writer.status
-		if status == 0 {
-			status = http.StatusOK
-		}
-		s.Debug.Event(traceID, "admin.response", map[string]any{
-			"status":      status,
-			"bytes_out":   writer.bytes,
-			"duration_ms": time.Since(start).Milliseconds(),
-			"handler":     handler,
-		})
-	}(time.Now())
-
-	s.handle(writer, r)
-}
-
 func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	if r.URL.Path == "/admin/api/login" && r.Method == http.MethodPost {
 		s.login(w, r)
 		return
@@ -278,13 +170,22 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	if isKeyManagementAPIPath(r.URL.Path) {
+		s.handleKeyManagementAPI(w, r)
+		return
+	}
 	if r.URL.Path == "/favicon.ico" {
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	isAPI := strings.HasPrefix(r.URL.Path, "/admin/api/")
-	if !s.auth(r) {
+	if authed, retryAfter := s.authenticate(r); !authed {
+		if retryAfter > 0 {
+			w.Header().Set("Retry-After", fmt.Sprintf("%d", int(retryAfter.Seconds())+1))
+			s.writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many attempts; try again shortly"})
+			return
+		}
 		if r.Method == http.MethodGet && (r.URL.Path == "/" || r.URL.Path == "/index.html") {
 			s.writePage(w, s.Login)
 			return
@@ -297,6 +198,10 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, 403, map[string]string{"error": "same-origin request required"})
 			return
 		}
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get("Origin") != "" && !sameOrigin(r) {
+		s.writeJSON(w, 403, map[string]string{"error": "same-origin request required"})
+		return
 	}
 
 	// static UI at root
@@ -324,19 +229,38 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	path := strings.TrimPrefix(r.URL.Path, "/admin/api/")
 	switch {
+	case path == "process/shutdown" && r.Method == http.MethodPost:
+		s.shutdownProcess(w, r)
 	case path == "logout" && r.Method == http.MethodPost:
 		s.logout(w, r)
 	case path == "2fa" || strings.HasPrefix(path, "2fa/"):
 		s.twoFactor(w, r, path)
+	case path == "key-management" && r.Method == http.MethodGet:
+		s.keyManagementStatus(w)
+	case path == "key-management/token" && r.Method == http.MethodPost:
+		s.generateKeyManagementToken(w, r)
+	case path == "key-management/token" && r.Method == http.MethodDelete:
+		s.revokeKeyManagementToken(w, r)
+	case path == "key-management/permissions" && r.Method == http.MethodPost:
+		s.saveKeyManagementPermissions(w, r)
 	case path == "state" && r.Method == http.MethodGet:
 		state := *s.Cfg.Get()
 		state.Server.Admin.Password = ""
 		state.Server.Admin.Token = ""
+		state.Server.Admin.KeyManagementToken = ""
 		state.Server.Admin.TOTPSecret = ""
 		state.Server.Admin.TOTPLastCounter = 0
 		var names []string
 		for _, up := range state.Upstreams {
-			names = append(names, up.VisibleModelNames()...)
+			for _, m := range up.VisibleModelNames() {
+				if s.Dubias != nil {
+					if real, deceptive := s.Dubias.RealModelName(up.ID, m); deceptive {
+						names = append(names, real)
+						continue
+					}
+				}
+				names = append(names, m)
+			}
 		}
 		s.writeJSON(w, 200, struct {
 			*config.Config
@@ -346,16 +270,14 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		}{&state, s.Cfg.Path(), modelalias.PresentationNames(names, state.Models.VariantOptions()), s.resolvedProtocols()})
 	case path == "cached-routes" && r.Method == http.MethodGet:
 		s.cachedRoutes(w)
-	case path == "debug/event" && r.Method == http.MethodPost:
-		s.debugUIEvent(w, r)
-	case path == "hitchance/defaults" && r.Method == http.MethodGet:
-		s.writeJSON(w, 200, hitchance.Default())
-	case path == "hitchance/preview" && r.Method == http.MethodPost:
-		s.hitchancePreview(w, r)
-	case path == "hitchance/reset" && r.Method == http.MethodPost:
-		s.hitchanceReset(w, r)
+	case path == "upstreams/health/reset" && r.Method == http.MethodPost:
+		s.resetUpstreamHealth(w, r)
 	case path == "settings" && r.Method == http.MethodPost:
 		s.saveSettings(w, r)
+	case path == "tiers/catalog" && r.Method == http.MethodGet:
+		s.tierCatalog(w, r)
+	case path == "tiers/refresh" && r.Method == http.MethodPost:
+		s.refreshTierCatalog(w, r)
 	case path == "upstream" && r.Method == http.MethodPost:
 		s.upsertUpstream(w, r)
 	case path == "upstream/test-and-add" && r.Method == http.MethodPost:
@@ -364,6 +286,8 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		s.importUpstream(w, r)
 	case path == "upstreams/mass-edit" && r.Method == http.MethodPost:
 		s.massEditUpstreams(w, r)
+	case path == "upstreams/reorder" && r.Method == http.MethodPost:
+		s.reorderUpstreams(w, r)
 	case path == "upstreams/refresh-models" && r.Method == http.MethodPost:
 		s.refreshModelsNow(w, r)
 	case path == "upstreams/discovery" && r.Method == http.MethodGet:
@@ -382,45 +306,46 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	case path == "upstreams/test-all/stream" && r.Method == http.MethodPost:
 		s.streamTestAllUpstreams(w, r)
 	case path == "upstreams/health" && r.Method == http.MethodGet:
-		s.writeJSON(w, 200, map[string]any{"upstreams": s.hitchanceHealth(), "updated_at": time.Now()})
+		s.writeJSON(w, 200, map[string]any{"upstreams": s.upstreamHealth(), "updated_at": time.Now()})
 	case path == "combo" && r.Method == http.MethodPost:
 		s.upsertCombo(w, r)
+	case path == "combo/toggle-model" && r.Method == http.MethodPost:
+		s.toggleComboModel(w, r)
+	case path == "combos/refresh" && r.Method == http.MethodPost:
+		s.refreshCombos(w, r)
 	case path == "combo" && r.Method == http.MethodDelete:
 		s.deleteCombo(w, r)
+	case path == "dubias/verdicts" && r.Method == http.MethodGet:
+		s.dubiasVerdicts(w, r)
+	case path == "dubias/verdicts" && r.Method == http.MethodDelete:
+		s.dubiasClearVerdicts(w, r)
+	case path == "dubias/check" && r.Method == http.MethodPost:
+		s.dubiasCheck(w, r)
+	case path == "dubias/stop" && r.Method == http.MethodPost:
+		s.dubiasStop(w, r)
 	case path == "key" && r.Method == http.MethodPost:
 		s.upsertKey(w, r)
 	case path == "key" && r.Method == http.MethodDelete:
 		s.deleteKey(w, r)
-	case path == "usage" && r.Method == http.MethodGet:
-		s.usage(w, r)
 	case path == "stats/clear" && r.Method == http.MethodPost:
 		s.clearStats(w)
 	case path == "stats" && r.Method == http.MethodGet:
 		s.stats(w)
+	case path == "metrics" && r.Method == http.MethodGet:
+		s.metrics(w, r)
 	case path == "proxies" && r.Method == http.MethodPost:
 		s.addProxies(w, r)
 	case path == "proxies" && r.Method == http.MethodDelete:
 		s.deleteProxy(w, r)
-	case path == "proxies/update" && r.Method == http.MethodPost:
-		s.updateProxy(w, r)
 	case path == "proxies/check" && r.Method == http.MethodPost:
 		s.checkProxies(w, r)
 	case path == "proxies/public/fetch" && r.Method == http.MethodPost:
 		s.fetchPublicProxies(w, r)
-	case path == "proxies/tor/status" && r.Method == http.MethodGet:
-		if tor, ok := s.Proxy.(interface{ TorStatus() map[string]any }); ok {
-			s.writeJSON(w, http.StatusOK, tor.TorStatus())
-		} else {
-			s.writeJSON(w, http.StatusOK, map[string]any{"state": "disabled"})
-		}
+	case path == "proxies/prune" && r.Method == http.MethodPost:
+		s.pruneDeadProxies(w, r)
 	default:
 		http.NotFound(w, r)
 	}
-}
-
-func (s *Server) debugUIEvent(w http.ResponseWriter, r *http.Request) {
-	// Client-controlled events can contain passwords and authenticator secrets.
-	s.writeJSON(w, http.StatusOK, map[string]string{"ok": "disabled"})
 }
 
 // ---------------------------------------------------------------------------
@@ -428,8 +353,7 @@ func (s *Server) debugUIEvent(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Hitchance           json.RawMessage `json:"hitchance"`
-		LoggingEnabled      *bool           `json:"logging_enabled"`
+		Routing             json.RawMessage `json:"routing"`
 		AutoModelsDiscovery *bool           `json:"auto_models_discovery"`
 		Server              *struct {
 			OpenAI    *config.ListenerCfg `json:"openai"`
@@ -443,56 +367,90 @@ func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request) {
 			} `json:"admin"`
 		} `json:"server"`
 		Usage          *config.UsageCfg          `json:"usage"`
+		Dubias         *config.DubiasCfg         `json:"dubias"`
 		Failover       json.RawMessage           `json:"failover"`
 		ModelDiscovery *config.ModelDiscoveryCfg `json:"model_discovery"`
 		Models         *struct {
-			ReasoningVariants   *bool `json:"reasoning_variants"`
-			PreferOtherVariants *bool `json:"prefer_other_variants"`
-			FastMode            *bool `json:"fast_mode"`
+			AutomaticFallback    *bool                     `json:"automatic_fallback"`
+			AutomaticVariants    *bool                     `json:"automatic_variants"`
+			TextMatchPercentage  *int                      `json:"text_match_percentage"`
+			ReasoningVariants    *bool                     `json:"reasoning_variants"`
+			PreferOtherVariants  *bool                     `json:"prefer_other_variants"`
+			FastMode             *bool                     `json:"fast_mode"`
+			CodexVariants        *bool                     `json:"codex_variants"`
+			DateVariants         *bool                     `json:"date_variants"`
+			BadVariants          *bool                     `json:"bad_variants"`
+			VariantOrder         []string                  `json:"variant_order"`
+			CustomVariants       []string                  `json:"custom_variants"`
+			VariantLevels        []modelalias.VariantLevel `json:"variant_levels"`
+			TierIgnoredModels    []string                  `json:"tier_ignored_models"`
+			TierAgentFilter      *bool                     `json:"tier_agent_filter"`
+			TierAgentAllowModels []string                  `json:"tier_agent_allow_models"`
 		} `json:"models"`
-		Proxies *config.ProxyCfg `json:"proxies"`
+		Proxies     *config.ProxyCfg       `json:"proxies"`
+		TierPricing *config.TierPricingCfg `json:"tier_pricing"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		s.writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
-	if len(in.Hitchance) > 0 {
-		if _, err := hitchance.Decode(s.Cfg.Get().Hitchance, in.Hitchance); err != nil {
+	if len(in.Routing) > 0 {
+		candidate := s.Cfg.Get().Routing
+		decoder := json.NewDecoder(bytes.NewReader(in.Routing))
+		decoder.DisallowUnknownFields()
+		if string(in.Routing) == "null" {
+			s.writeJSON(w, 400, map[string]string{"error": "routing must be an object"})
+			return
+		}
+		if err := decoder.Decode(&candidate); err != nil {
+			s.writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		if err := candidate.Validate(); err != nil {
 			s.writeJSON(w, 400, map[string]string{"error": err.Error()})
 			return
 		}
 	}
 	if len(in.Failover) > 0 {
-		s.writeJSON(w, 400, map[string]string{"error": "failover is retired; configure hitchance instead"})
+		s.writeJSON(w, 400, map[string]string{"error": "failover is retired; configure routing instead"})
 		return
 	}
 	if in.Server != nil && in.Server.Admin.Path != nil && strings.ContainsAny(*in.Server.Admin.Path, "?#\\") {
 		s.writeJSON(w, 400, map[string]string{"error": "admin path must not contain a query, fragment or backslash"})
 		return
 	}
-	if in.Proxies != nil && in.Proxies.Tor != (config.TorCfg{}) {
-		if err := config.ValidateTorCfg(in.Proxies.Tor); err != nil {
-			s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	if in.TierPricing != nil {
+		if in.TierPricing.RefreshIntervalMinutes != 0 && (in.TierPricing.RefreshIntervalMinutes < 15 || in.TierPricing.RefreshIntervalMinutes > 525600) {
+			s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "tier_pricing.refresh_interval_minutes must be between 15 and 525600"})
 			return
 		}
+		if len(in.TierPricing.Sources) > 0 {
+			validated, err := validateTierSources(in.TierPricing.Sources)
+			if err != nil {
+				s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			in.TierPricing.Sources = validated
+		}
+	}
+	if in.Models != nil && in.Models.TextMatchPercentage != nil &&
+		!modelalias.ValidTextMatchPercentage(*in.Models.TextMatchPercentage) {
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "models.text_match_percentage must be between 90 and 100"})
+		return
 	}
 	err := s.Cfg.Update(func(c *config.Config) error {
-		if len(in.Hitchance) > 0 {
-			var err error
-			c.Hitchance, err = hitchance.Decode(c.Hitchance, in.Hitchance)
-			if err != nil {
+		if len(in.Routing) > 0 {
+			if string(in.Routing) == "null" {
+				return fmt.Errorf("routing must be an object")
+			}
+			decoder := json.NewDecoder(bytes.NewReader(in.Routing))
+			decoder.DisallowUnknownFields()
+			if err := decoder.Decode(&c.Routing); err != nil {
 				return err
 			}
-			c.Hitchance.RetryCycles = 0
 		}
 		if in.AutoModelsDiscovery != nil {
 			c.AutoModelsDiscovery = *in.AutoModelsDiscovery
-		}
-		if in.LoggingEnabled != nil {
-			if *in.LoggingEnabled && s.Debug == nil {
-				return fmt.Errorf("logging is not configured")
-			}
-			c.LoggingEnabled = *in.LoggingEnabled
 		}
 		if in.Server != nil {
 			if in.Server.OpenAI != nil {
@@ -514,12 +472,17 @@ func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request) {
 				c.Server.Admin.Username = username
 			}
 			if in.Server.Admin.Password != "" {
-				c.Server.Admin.Password = in.Server.Admin.Password
+				if hash, err := HashPassword(in.Server.Admin.Password); err == nil {
+					c.Server.Admin.Password = hash
+				}
 			}
 			c.Server.Admin.Token = ""
 		}
 		if in.Usage != nil {
 			c.Usage = *in.Usage
+		}
+		if in.Dubias != nil {
+			c.Dubias = *in.Dubias
 		}
 		if in.ModelDiscovery != nil {
 			c.ModelDiscovery = *in.ModelDiscovery
@@ -528,6 +491,24 @@ func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if in.Models != nil {
+			if in.Models.AutomaticFallback != nil {
+				c.Models.AutomaticFallback = *in.Models.AutomaticFallback
+			}
+			if in.Models.AutomaticVariants != nil {
+				c.Models.AutomaticVariants = *in.Models.AutomaticVariants
+			}
+			if in.Models.TextMatchPercentage != nil {
+				c.Models.TextMatchPercentage = *in.Models.TextMatchPercentage
+			}
+			if in.Models.TierAgentFilter != nil {
+				c.Models.TierAgentFilter = in.Models.TierAgentFilter
+			}
+			if in.Models.TierAgentAllowModels != nil {
+				c.Models.TierAgentAllowModels = append([]string{}, in.Models.TierAgentAllowModels...)
+			}
+			if in.Models.TierIgnoredModels != nil {
+				c.Models.TierIgnoredModels = append([]string{}, in.Models.TierIgnoredModels...)
+			}
 			if in.Models.ReasoningVariants != nil {
 				c.Models.ReasoningVariants = in.Models.ReasoningVariants
 			}
@@ -537,6 +518,42 @@ func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request) {
 			if in.Models.FastMode != nil {
 				c.Models.FastMode = *in.Models.FastMode
 			}
+			if in.Models.CodexVariants != nil {
+				c.Models.CodexVariants = *in.Models.CodexVariants
+			}
+			if in.Models.DateVariants != nil {
+				c.Models.DateVariants = in.Models.DateVariants
+			}
+			if in.Models.BadVariants != nil {
+				c.Models.BadVariants = *in.Models.BadVariants
+			}
+			if in.Models.VariantLevels != nil {
+				c.Models.VariantLevels = in.Models.VariantLevels
+				c.Models.ReasoningVariants = nil
+				c.Models.PreferOtherVariants = false
+				c.Models.FastMode = false
+				c.Models.CodexVariants = false
+				c.Models.DateVariants = nil
+				c.Models.BadVariants = false
+				c.Models.VariantOrder = nil
+				c.Models.CustomVariants = nil
+			} else {
+				if in.Models.VariantOrder != nil {
+					c.Models.VariantOrder = in.Models.VariantOrder
+				}
+				if in.Models.CustomVariants != nil {
+					c.Models.CustomVariants = in.Models.CustomVariants
+				}
+			}
+		}
+		if in.TierPricing != nil {
+			c.TierPricing.Enabled = in.TierPricing.Enabled
+			if in.TierPricing.RefreshIntervalMinutes >= 15 {
+				c.TierPricing.RefreshIntervalMinutes = in.TierPricing.RefreshIntervalMinutes
+			}
+			if in.TierPricing.Sources != nil {
+				c.TierPricing.Sources = append([]string(nil), in.TierPricing.Sources...)
+			}
 		}
 		if in.Proxies != nil {
 			// merge: keep the pool, update settings
@@ -545,9 +562,6 @@ func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request) {
 			c.Proxies.ExcludeCountries = in.Proxies.ExcludeCountries
 			if in.Proxies.PublicSources != nil {
 				c.Proxies.PublicSources = in.Proxies.PublicSources
-			}
-			if in.Proxies.Tor != (config.TorCfg{}) {
-				c.Proxies.Tor = in.Proxies.Tor
 			}
 			if in.Proxies.List != nil {
 				c.Proxies.List = in.Proxies.List
@@ -666,9 +680,7 @@ func (s *Server) upsertUpstream(w http.ResponseWriter, r *http.Request) {
 				if _, ok := provided["key_blocked_models"]; !ok {
 					up.KeyBlockedModels = config.CloneModelAliases(u.KeyBlockedModels)
 				}
-				if _, ok := provided["hitchance_state"]; !ok && up.HitchanceIdentity() == u.HitchanceIdentity() {
-					up.HitchanceState = u.HitchanceState
-				}
+
 				up.ModelsRefreshedAt = u.ModelsRefreshedAt
 				up.ModelsRefreshError = u.ModelsRefreshError
 				identity := config.ExactEndpointIdentity(&up)
@@ -915,6 +927,37 @@ func (s *Server) massEditUpstreams(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, 200, map[string]any{"ok": "updated", "updated": updated})
 }
 
+func (s *Server) reorderUpstreams(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Order []string `json:"order"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		s.writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	if len(in.Order) == 0 {
+		s.writeJSON(w, 400, map[string]string{"error": "order must be a non-empty array of upstream IDs"})
+		return
+	}
+	err := s.Cfg.Update(func(c *config.Config) error {
+		index := map[string]int{}
+		for i, id := range in.Order {
+			index[id] = i + 1
+		}
+		for _, up := range c.Upstreams {
+			if p, ok := index[up.ID]; ok {
+				up.Priority = p
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		s.writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	s.writeJSON(w, 200, map[string]any{"ok": true})
+}
+
 func (s *Server) deleteUpstream(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
 	if id == "" {
@@ -945,7 +988,7 @@ func (s *Server) deleteUpstream(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, 200, map[string]string{"ok": "deleted"})
 }
 
-// testUpstream fires a minimal chat completion against one upstream.
+// testUpstream checks schema capabilities without running inference.
 func (s *Server) testUpstream(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		ID    string `json:"id"`
@@ -968,7 +1011,7 @@ func (s *Server) testUpstream(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, 200, s.testOneUpstream(r.Context(), up, in.Model))
 }
 
-func snapshotTestUpstreams(cfg *config.Config, ids []string) []*config.Upstream {
+func snapshotTestUpstreams(cfg *config.Config, ids []string, includeDisabled bool) []*config.Upstream {
 	wanted := map[string]bool{}
 	for _, id := range ids {
 		if id = strings.TrimSpace(id); id != "" {
@@ -977,7 +1020,7 @@ func snapshotTestUpstreams(cfg *config.Config, ids []string) []*config.Upstream 
 	}
 	var ups []*config.Upstream
 	for _, u := range cfg.Upstreams {
-		if u == nil || !u.Enabled || (len(wanted) > 0 && !wanted[u.ID]) {
+		if u == nil || !includeDisabled && !u.Enabled || (len(wanted) > 0 && !wanted[u.ID]) {
 			continue
 		}
 		cp := *u
@@ -1012,7 +1055,7 @@ func (s *Server) testOneUpstream(ctx context.Context, up *config.Upstream, model
 		"key_count": len(config.NormalizeAPIKeys(up.APIKeys)),
 	}
 	md := s.Cfg.Get().ModelDiscovery
-	client := discoveryClient(md, 3*time.Second)
+	client := s.debugHTTPClient(discoveryClient(md, 3*time.Second))
 	defer client.CloseIdleConnections()
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
@@ -1057,15 +1100,41 @@ func (s *Server) upsertKey(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 400, map[string]string{"error": "name is required"})
 		return
 	}
+	keyType := strings.ToLower(strings.TrimSpace(in.Type))
+	switch keyType {
+	case "", config.APIKeyTypeUse:
+		keyType = config.APIKeyTypeUse
+	case config.APIKeyTypeManagement:
+	default:
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "type must be use or management"})
+		return
+	}
+	in.Type = keyType
 	isNew := true
 	errKeyNotFound := errors.New("API key not found")
+	errKeyTypeImmutable := errors.New("cannot change API key type after creation")
 	err := s.Cfg.Update(func(c *config.Config) error {
 		for i, k := range c.APIKeys {
 			if k.ID == in.ID {
+				if k.EffectiveType() != in.Type {
+					return errKeyTypeImmutable
+				}
 				isNew = false
 				in.Key = k.Key // keep existing credential
+				in.Type = k.EffectiveType()
 				in.CreatedAt = k.CreatedAt
 				in.LastUsed = k.LastUsed
+				if in.IsManagement() {
+					in.AllowedModels = nil
+					in.BlockedModels = nil
+					in.RPM, in.RPD, in.TPD = 0, 0, 0
+					if in.Permissions == nil {
+						perms := k.EffectivePermissions()
+						in.Permissions = &perms
+					}
+				} else {
+					in.Permissions = nil
+				}
 				c.APIKeys[i] = &in
 				return nil
 			}
@@ -1076,11 +1145,26 @@ func (s *Server) upsertKey(w http.ResponseWriter, r *http.Request) {
 		if in.ID == "" {
 			in.ID = newKeyID()
 		}
-		in.Key = "sk-" + strings.ToLower(hex.EncodeToString(func() []byte {
-			b := make([]byte, 24)
-			_, _ = rand.Read(b)
-			return b
-		}()))
+		if in.IsManagement() {
+			token, err := newKeyManagementToken()
+			if err != nil {
+				return err
+			}
+			in.Key = token
+			in.AllowedModels = nil
+			in.BlockedModels = nil
+			in.RPM, in.RPD, in.TPD = 0, 0, 0
+			if in.Permissions == nil {
+				in.Permissions = &config.KeyManagementPermissions{}
+			}
+		} else {
+			in.Key = "sk-" + strings.ToLower(hex.EncodeToString(func() []byte {
+				b := make([]byte, 24)
+				_, _ = rand.Read(b)
+				return b
+			}()))
+			in.Permissions = nil
+		}
 		in.CreatedAt = time.Now()
 		c.APIKeys = append(c.APIKeys, &in)
 		return nil
@@ -1088,6 +1172,10 @@ func (s *Server) upsertKey(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, errKeyNotFound) {
 			s.writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		if errors.Is(err, errKeyTypeImmutable) {
+			s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
 		s.writeJSON(w, 500, map[string]string{"error": err.Error()})
@@ -1136,12 +1224,18 @@ func (s *Server) deleteKey(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 // proxy rotation pool
 
-// addProxies accepts a list of proxy URLs (protocol://host:port or
-// protocol://user:pass@host:port) and appends new ones to the pool.
+// normalizeAdminProxyURL validates public/free proxy URLs (no credentials).
 func normalizeAdminProxyURL(raw string) (string, error) {
+	return normalizePublicProxyURL(raw, "http")
+}
+
+func normalizePublicProxyURL(raw, defaultScheme string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return "", errors.New("proxy URL is empty")
+	}
+	if defaultScheme == "" {
+		defaultScheme = "http"
 	}
 	raw = strings.ReplaceAll(raw, `\`, "/")
 	if !strings.Contains(raw, "://") {
@@ -1150,15 +1244,18 @@ func normalizeAdminProxyURL(raw string) (string, error) {
 			if (scheme == "http" || scheme == "https" || scheme == "socks5") && strings.HasPrefix(raw[split+1:], "/") {
 				raw = scheme + "://" + strings.TrimLeft(raw[split+1:], "/")
 			} else {
-				raw = "http://" + raw
+				raw = defaultScheme + "://" + raw
 			}
 		} else {
-			raw = "http://" + raw
+			raw = defaultScheme + "://" + raw
 		}
 	}
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed.Host == "" || parsed.Hostname() == "" || parsed.Port() == "" || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return "", errors.New("proxy URL must include protocol and host")
+		return "", errors.New("proxy URL must include protocol and host:port")
+	}
+	if parsed.User != nil {
+		return "", errors.New("only public and free proxies without credentials are supported")
 	}
 	switch strings.ToLower(parsed.Scheme) {
 	case "http", "https", "socks5":
@@ -1200,7 +1297,7 @@ func (s *Server) addProxies(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			seen[u] = true
-			c.Proxies.List = append(c.Proxies.List, &config.ProxyEntry{URL: u, Source: "private"})
+			c.Proxies.List = append(c.Proxies.List, &config.ProxyEntry{URL: u, Source: "public"})
 			added = append(added, u)
 		}
 		return nil
@@ -1242,47 +1339,6 @@ func (s *Server) deleteProxy(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, 200, map[string]string{"ok": "deleted"})
 }
 
-func (s *Server) updateProxy(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		OldURL string `json:"old_url"`
-		NewURL string `json:"new_url"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		s.writeJSON(w, 400, map[string]string{"error": err.Error()})
-		return
-	}
-	in.OldURL = strings.TrimSpace(in.OldURL)
-	if in.OldURL == "" || strings.TrimSpace(in.NewURL) == "" {
-		s.writeJSON(w, 400, map[string]string{"error": "old_url and new_url required"})
-		return
-	}
-	normalized, normalizeErr := normalizeAdminProxyURL(in.NewURL)
-	if normalizeErr != nil {
-		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": normalizeErr.Error()})
-		return
-	}
-	in.NewURL = normalized
-	err := s.Cfg.Update(func(c *config.Config) error {
-		for _, p := range c.Proxies.List {
-			if p.URL == in.NewURL && p.URL != in.OldURL {
-				return errors.New("proxy URL already exists")
-			}
-		}
-		for _, p := range c.Proxies.List {
-			if p.URL == in.OldURL {
-				p.URL = in.NewURL
-				return nil
-			}
-		}
-		return errors.New("proxy not found")
-	})
-	if err != nil {
-		s.writeJSON(w, 400, map[string]string{"error": err.Error()})
-		return
-	}
-	s.writeJSON(w, 200, map[string]string{"ok": "updated"})
-}
-
 // checkProxies validates entries: exit-IP canary through the proxy,
 // geo lookup (country, city, region), latency. Working + non-excluded proxies join the
 // rotation pool automatically.
@@ -1303,9 +1359,12 @@ func (s *Server) checkProxies(w http.ResponseWriter, r *http.Request) {
 		Source     string   `json:"source"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
-	if req.Source != "" && req.Source != "public" && req.Source != "private" {
-		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid proxy source"})
+	if req.Source != "" && req.Source != "public" {
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "only public/free proxies are supported"})
 		return
+	}
+	if req.Source == "" {
+		req.Source = "public"
 	}
 
 	var targets []string
@@ -1450,44 +1509,12 @@ func lookupGeo(ip string) (string, string, string) {
 }
 
 // ---------------------------------------------------------------------------
-// usage + stats
-
-func (s *Server) usage(w http.ResponseWriter, r *http.Request) {
-	snap := s.Store.Snapshot()
-	type rec struct {
-		KeyID     string `json:"key_id"`
-		Model     string `json:"model"`
-		Day       string `json:"day"`
-		Requests  int64  `json:"requests"`
-		Errors    int64  `json:"errors"`
-		TokensIn  int64  `json:"tokens_in"`
-		TokensOut int64  `json:"tokens_out"`
-	}
-	out := []rec{}
-	for k, v := range snap {
-		parts := strings.SplitN(k, "|", 3)
-		if len(parts) != 3 {
-			continue
-		}
-		out = append(out, rec{
-			KeyID: parts[0], Model: parts[1], Day: parts[2],
-			Requests: v.Requests, Errors: v.Errors,
-			TokensIn: v.TokensIn, TokensOut: v.TokensOut,
-		})
-	}
-	// sort by day desc, then key
-	for i := 1; i < len(out); i++ {
-		for j := i; j > 0 && (out[j].Day > out[j-1].Day ||
-			(out[j].Day == out[j-1].Day && out[j].KeyID < out[j-1].KeyID)); j-- {
-			out[j], out[j-1] = out[j-1], out[j]
-		}
-	}
-	s.writeJSON(w, 200, map[string]any{"records": out})
-}
+// stats
 
 func (s *Server) stats(w http.ResponseWriter) {
 	cfg := s.Cfg.Get()
 	var reqs, errs, tin, tout int64
+	var daily []store.DailyStat
 	if s.Store != nil {
 		snap := s.Store.Snapshot()
 		for _, v := range snap {
@@ -1496,6 +1523,7 @@ func (s *Server) stats(w http.ResponseWriter) {
 			tin += v.TokensIn
 			tout += v.TokensOut
 		}
+		daily = s.Store.DailyStats(14)
 	}
 	active := 0
 	enabledUp := 0
@@ -1528,6 +1556,7 @@ func (s *Server) stats(w http.ResponseWriter) {
 		"errors":       errs,
 		"tokens_in":    tin,
 		"tokens_out":   tout,
+		"daily":        daily,
 		"keys_total":   len(cfg.APIKeys),
 		"keys_active":  active,
 		"upstreams":    len(cfg.Upstreams),
@@ -1547,10 +1576,6 @@ func (s *Server) stats(w http.ResponseWriter) {
 }
 
 func (s *Server) cachedRoutes(w http.ResponseWriter) {
-	ttlHours := s.Cfg.Get().Hitchance.UpstreamCacheTTLHours
-	if ttlHours <= 0 {
-		ttlHours = 24
-	}
 	var routes []CachedRouteEntry
 	if s.Proxy != nil {
 		routes = s.Proxy.CachedUpstreams()
@@ -1559,20 +1584,66 @@ func (s *Server) cachedRoutes(w http.ResponseWriter) {
 		routes = []CachedRouteEntry{}
 	}
 	var names []string
-	visibleRoutes := []CachedRouteEntry{}
+	visibleRoutes := []cachedRouteView{}
 	upstreamByID := map[string]any{}
 	for _, route := range routes {
 		for _, up := range s.Cfg.Get().Upstreams {
 			if up.ID == route.UpstreamID && up.ModelVisible(route.Model) {
-				names = append(names, route.Model)
 				entry := route
 				entry.UsedKey = usedKeyOf(up, route.KeyFingerprint)
-				visibleRoutes = append(visibleRoutes, entry)
+				raw := entry.UpstreamModel
+				if raw == "" {
+					raw = entry.Model
+				}
+				fingerprint := entry.KeyFingerprint
+				if fingerprint == "" {
+					if keys := config.KeyResponseCredentials(up); len(keys) == 1 {
+						fingerprint = config.KeyFingerprint(keys[0])
+					}
+				}
+				score := s.healthManager().KeyHitchance(up, raw, fingerprint)
+				if score.Percent != nil && *score.Percent == 0 {
+					break
+				}
+				effectiveName := route.Model
+				if s.Dubias != nil {
+					if real, deceptive := s.Dubias.RealModelName(up.ID, route.Model); deceptive {
+						effectiveName = real
+					} else if real, deceptive := s.Dubias.RealModelName(up.ID, raw); deceptive {
+						effectiveName = real
+					}
+				}
+				names = append(names, effectiveName)
+				visibleRoutes = append(visibleRoutes, cachedRouteView{CachedRouteEntry: entry, Hitchance: score})
 				upstreamByID[up.ID] = map[string]any{
 					"id": up.ID, "base_url": up.BaseURL, "type": up.Type, "api_keys": up.APIKeys,
 					"enabled": up.Enabled, "hidden_invalid": up.HiddenInvalid,
 				}
 				break
+			}
+		}
+	}
+	if s.Dubias != nil {
+		enabledUp := map[string]*config.Upstream{}
+		for _, up := range s.Cfg.Get().Upstreams {
+			if up != nil && up.ModelsVisible() {
+				enabledUp[up.ID] = up
+			}
+		}
+		for _, v := range s.Dubias.Verdicts() {
+			up := enabledUp[v.UpstreamID]
+			if up == nil {
+				continue
+			}
+			switch v.Status {
+			case dubias.StatusMatch:
+				if up.ModelVisible(v.Model) {
+					names = append(names, v.Model)
+				}
+			case dubias.StatusDeceptive:
+				if real, ok := s.Dubias.RealModelName(v.UpstreamID, v.Model); ok && real != "" {
+					names = append(names, real)
+				}
 			}
 		}
 	}
@@ -1587,7 +1658,8 @@ func (s *Server) cachedRoutes(w http.ResponseWriter) {
 		"routes":              visibleRoutes,
 		"upstreams":           upstreams,
 		"resolved_protocols":  s.resolvedProtocols(),
-		"ttl_hours":           ttlHours,
+		"ttl_hours":           0,
+		"history_expires":     false,
 	})
 }
 
@@ -1626,11 +1698,8 @@ func (s *Server) resolvedProtocols() map[string]string {
 }
 
 // usedKeyOf returns the upstream credential matching the fingerprint recorded
-// with a cached route. Routes recorded before fingerprints existed — and keys
-// rotated away — fall back to the upstream's own key: with a single key there
-// is exactly one candidate, and with several the pool's first is the
-// least-wrong display until the model is served again and the real
-// fingerprint lands.
+// with a cached route. Unknown or removed credentials must never be displayed
+// as another key that has not actually served this combination.
 func usedKeyOf(up *config.Upstream, fingerprint string) string {
 	if up == nil {
 		return ""
@@ -1641,9 +1710,6 @@ func usedKeyOf(up *config.Upstream, fingerprint string) string {
 				return key
 			}
 		}
-	}
-	if len(up.APIKeys) > 0 {
-		return up.APIKeys[0]
 	}
 	return ""
 }

@@ -127,12 +127,12 @@ func BenchmarkConsolidate(b *testing.B) {
 	}
 }
 
-func BenchmarkHitchanceIdentity(b *testing.B) {
+func BenchmarkRoutingIdentity(b *testing.B) {
 	cfg := realisticConfig()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		for _, up := range cfg.Upstreams {
-			_ = up.HitchanceIdentity()
+			_ = up.RoutingIdentity()
 		}
 	}
 }
