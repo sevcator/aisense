@@ -106,6 +106,15 @@ func (p *Proxy) markCredentialFailure(up *config.Upstream, key, model string, fr
 	identity := rateModelKey(model, key)
 	text := upstreamerror.ErrorText(fr.evidence())
 	escalateKeyWide := rateIsKeyWide(header, text, model)
+	inheritedStrikes := 0
+	if !escalateKeyWide && identity.model != "" {
+		// If this key already escalated to a key-wide throttle within the last
+		// 5 minutes (with no intervening success clearing it), keep subsequent
+		// 429s key-wide immediately instead of probing a second model first.
+		if global := state.rateLimits[rateModelKey("", key)]; global.strikes > 0 && now.Sub(global.until) <= 5*time.Minute {
+			escalateKeyWide = true
+		}
+	}
 	if !escalateKeyWide && identity.model != "" {
 		// If two distinct models on the same key hit HTTP 429 within 30s,
 		// treat the rate limit as key-wide so auto-best stops hammering every
@@ -114,6 +123,7 @@ func (p *Proxy) markCredentialFailure(up *config.Upstream, key, model string, fr
 			if other.key == key && other.model != "" && other.model != identity.model &&
 				otherRest.until.After(now) && now.Sub(otherRest.observedAt) <= 30*time.Second {
 				escalateKeyWide = true
+				inheritedStrikes = max(inheritedStrikes, otherRest.strikes)
 				break
 			}
 		}
@@ -125,6 +135,9 @@ func (p *Proxy) markCredentialFailure(up *config.Upstream, key, model string, fr
 	// Old bursts do not keep increasing a later independent request's rest.
 	if time.Since(rest.until) > 5*time.Minute {
 		rest.strikes = 0
+	}
+	if inheritedStrikes > rest.strikes {
+		rest.strikes = inheritedStrikes
 	}
 	delay := min(time.Minute, 15*time.Second*time.Duration(1<<min(rest.strikes, 3)))
 	if advertised, ok := providerRateDelay(header, fr.evidence(), text, now); ok {
@@ -159,6 +172,7 @@ func (p *Proxy) clearCredentialRateLimit(up *config.Upstream, key, model string,
 	p.upstreamKeyMu.Lock()
 	defer p.upstreamKeyMu.Unlock()
 	if state := p.upstreamKeys[up.ID]; state != nil && state.identity == keyPoolIdentity(up) {
+		delete(state.cooldownStrikes, key)
 		for _, identity := range []modelCredential{rateModelKey(model, key), rateModelKey("", key)} {
 			if !state.rateLimits[identity].observedAt.After(started) {
 				rest := state.rateLimits[identity]

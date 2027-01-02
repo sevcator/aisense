@@ -274,3 +274,78 @@ func TestRepeatedRateLimitsDoNotShrinkBackoffToShortAdvertisedDelay(t *testing.T
 		t.Fatalf("larger Retry-After on repeated strike should still be honored (~90s), got %s", third)
 	}
 }
+
+func TestKeyWideEscalationInheritsStrikesAndStaysKeyWide(t *testing.T) {
+	up := &config.Upstream{ID: "rate", BaseURL: "https://provider.invalid", Enabled: true, AuthMode: "swap", APIKeys: []string{"key"}, Models: []string{"m1", "m2", "m3"}}
+	p := protocolGateway(t, up)
+
+	// Model 1 hits 429 with a short Retry-After (5s); model 2 hits 429 right
+	// afterward on the same key -> escalates key-wide and inherits strike >= 1,
+	// so backoff must be >= 30s rather than resetting to 5s.
+	p.markCredentialFailure(up, "key", "m1", rateFailure(429, `{"error":{"message":"Provider busy, retry later"}}`, "5"))
+	p.markCredentialFailure(up, "key", "m2", rateFailure(429, `{"error":{"message":"Provider busy, retry later"}}`, "5"))
+	if p.keyReady(up, "key", "m3") {
+		t.Fatal("unrelated model remained ready after key-wide escalation")
+	}
+	if left := time.Until(p.nextCredentialReady(up, "m3")); left < 29*time.Second || left > 32*time.Second {
+		t.Fatalf("key-wide escalation should inherit strike backoff (>=30s), got %s", left)
+	}
+
+	// Simulate the key-wide pause expiring with no intervening success. A
+	// single 429 on m1 must immediately stay key-wide (blocking m2 and m3) and
+	// advance to 60s backoff without needing a second model to fail again.
+	p.upstreamKeyMu.Lock()
+	state := p.upstreamKeys[up.ID]
+	global := state.rateLimits[rateModelKey("", "key")]
+	global.until = time.Now().Add(-time.Second)
+	state.rateLimits[rateModelKey("", "key")] = global
+	m1 := state.rateLimits[rateModelKey("m1", "key")]
+	m1.until = time.Now().Add(-time.Second)
+	state.rateLimits[rateModelKey("m1", "key")] = m1
+	p.upstreamKeyMu.Unlock()
+
+	p.markCredentialFailure(up, "key", "m1", rateFailure(429, `{"error":{"message":"Provider busy, retry later"}}`, "5"))
+	if p.keyReady(up, "key", "m2") || p.keyReady(up, "key", "m3") {
+		t.Fatal("subsequent 429 on an already-escalated key failed to stay key-wide")
+	}
+	if left := time.Until(p.nextCredentialReady(up, "m2")); left < 59*time.Second || left > 62*time.Second {
+		t.Fatalf("subsequent key-wide 429 should advance to 60s backoff, got %s", left)
+	}
+}
+
+func TestRepeatedQuotaFailuresEscalateCooldownAndResetOnSuccess(t *testing.T) {
+	p, m := newTestGateway(t, func(c *config.Config) {
+		c.Upstreams = []*config.Upstream{{
+			ID: "up-melon", Enabled: true, Type: "openai", BaseURL: "https://melon.invalid",
+			Models: []string{"gpt-6-luna-bonus"}, AuthMode: "swap", APIKeys: []string{"spent-key"},
+		}}
+	})
+	up := m.Get().Upstreams[0]
+
+	p.markUpstreamKeyFailure(up, "spent-key", http.StatusForbidden, nil)
+	first := time.Until(p.upstreamKeys[up.ID].cooldown["spent-key"])
+	if first < 4*time.Minute || first > 6*time.Minute {
+		t.Fatalf("first quota failure cooldown=%s, want ~5m", first)
+	}
+
+	p.markUpstreamKeyFailure(up, "spent-key", http.StatusForbidden, nil)
+	second := time.Until(p.upstreamKeys[up.ID].cooldown["spent-key"])
+	if second < 9*time.Minute || second > 11*time.Minute {
+		t.Fatalf("second consecutive quota failure cooldown=%s, want ~10m", second)
+	}
+
+	p.markUpstreamKeyFailure(up, "spent-key", http.StatusPaymentRequired, nil)
+	third := time.Until(p.upstreamKeys[up.ID].cooldown["spent-key"])
+	if third < 19*time.Minute || third > 21*time.Minute {
+		t.Fatalf("third consecutive quota failure cooldown=%s, want ~20m", third)
+	}
+
+	// Recovery clears strikes back to the initial 5m cooldown.
+	p.clearCredentialRateLimit(up, "spent-key", "gpt-6-luna-bonus", time.Now())
+	p.upstreamKeys[up.ID].cooldown["spent-key"] = time.Time{}
+	p.markUpstreamKeyFailure(up, "spent-key", http.StatusForbidden, nil)
+	afterRecovery := time.Until(p.upstreamKeys[up.ID].cooldown["spent-key"])
+	if afterRecovery < 4*time.Minute || afterRecovery > 6*time.Minute {
+		t.Fatalf("cooldown after recovery=%s, want reset to ~5m", afterRecovery)
+	}
+}

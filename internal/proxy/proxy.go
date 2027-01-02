@@ -139,6 +139,7 @@ type upstreamKeyPoolState struct {
 	identity          string // exact endpoint plus authentication context
 	cursor            uint64
 	cooldown          map[string]time.Time
+	cooldownStrikes   map[string]int
 	models            map[modelCredential]time.Time
 	rateLimits        map[modelCredential]rateLimitRest
 	rateOverflowUntil time.Time
@@ -2223,6 +2224,14 @@ func (p *Proxy) markUpstreamKeyFailure(up *config.Upstream, key string, status i
 		state = &upstreamKeyPoolState{identity: keyPoolIdentity(up), cooldown: map[string]time.Time{}}
 		p.upstreamKeys[up.ID] = state
 	}
+	if status != http.StatusTooManyRequests {
+		if state.cooldownStrikes == nil {
+			state.cooldownStrikes = map[string]int{}
+		}
+		strikes := state.cooldownStrikes[key]
+		duration = max(duration, min(time.Hour, (5*time.Minute)<<min(strikes, 4)))
+		state.cooldownStrikes[key] = min(strikes+1, 4)
+	}
 	until := time.Now().Add(duration)
 	if until.After(state.cooldown[key]) {
 		state.cooldown[key] = until
@@ -2798,7 +2807,9 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, typ string, errFn 
 	}
 	if vision != nil {
 		summary.images, summary.bytes = vision.images, vision.bytes
-		summary.logVisionPlan(model, vision.fallbacks(attempts))
+		if !vision.hasNativeVision {
+			summary.logVisionPlan(model, vision.fallbacks(attempts))
+		}
 	} else if !exact && mayHaveImages(body) {
 		if paths := imagePaths(body); len(paths) > 0 {
 			summary.logUnrecognisedImages(model, paths)
@@ -2816,7 +2827,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, typ string, errFn 
 	rateLimited := map[string]bool{}
 	phases := []tierSearchPhase{{}}
 	if tierExpanded {
-		known := p.tierCachedRoutes(typ, attempts, key, body)
+		known := p.tierCachedRoutes(typ, vision.tierCacheCandidates(attempts), key, body)
 		phases = []tierSearchPhase{{routes: known}}
 		if len(known) > 0 {
 			phases = append([]tierSearchPhase{{cached: true, routes: known}}, phases...)
@@ -2836,6 +2847,9 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, typ string, errFn 
 			for _, attempt := range attempts {
 				if r.Context().Err() != nil {
 					return
+				}
+				if phase.cached && vision.isTextOnly(attempt) {
+					continue
 				}
 				modelRequest := request
 				if (tierExpanded || automaticFallbackExpanded) && !vplan.ownsAttempt(attempt) {
@@ -3167,7 +3181,7 @@ func (p *Proxy) serveModel(w http.ResponseWriter, r *http.Request, typ string, e
 					upstreamRequest.URL.RawQuery = query.Encode()
 				}
 				if fallback {
-					upstreamRequest = upstreamRequest.WithContext(context.WithValue(upstreamRequest.Context(), responseStartDeadlineKey{}, vision.deadline))
+					upstreamRequest = upstreamRequest.WithContext(context.WithValue(upstreamRequest.Context(), responseStartDeadlineKey{}, vision.fallbackDeadline()))
 				}
 				if len(routes) > 1 || !strings.EqualFold(upstreamModel, model) {
 					p.trace(r, "model_alias.attempt", map[string]any{

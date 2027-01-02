@@ -174,6 +174,9 @@ func TestPlanVisionPutsFallbacksFirst(t *testing.T) {
 	if attempts, _ := planVision(image, []string{"glm-4.6v", "glm-5.3"}, models, open); !slices.Equal(attempts, []string{"glm-4.6v", "glm-5v-turbo", "glm-4.5v", "glm-5.3"}) {
 		t.Fatalf("models already asked for are not repeated: %v", attempts)
 	}
+	if attempts, _ := planVision(image, []string{"gemini-4-neon", "glm-5.3", "gpt-6.3-astra"}, models, open); !slices.Equal(attempts, []string{"gemini-4-neon", "gpt-6.3-astra", "glm-5v-turbo", "glm-4.6v", "glm-4.5v", "glm-5.3"}) {
+		t.Fatalf("vision-capable models must run before text-only models strip images: %v", attempts)
+	}
 }
 
 func TestResponseStartBudgetCoversTheUpload(t *testing.T) {

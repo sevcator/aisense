@@ -373,3 +373,111 @@ func TestRequestWithoutImagesIsUntouched(t *testing.T) {
 		t.Fatalf("the body changed: %v", got)
 	}
 }
+
+// A slow failing native vision model earlier in a combo must not exhaust the
+// vision fallback budget or cause a middle text-only model to strip images
+// before later vision-capable models and vision fallbacks get their turn.
+func TestMultiModelImageTurnTriesAllVisionModelsAndFreshFallbackBudgetBeforeStripping(t *testing.T) {
+	budget, floor := visionFallbackBudget, visionAttemptFloor
+	visionFallbackBudget, visionAttemptFloor = 250*time.Millisecond, 50*time.Millisecond
+	t.Cleanup(func() { visionFallbackBudget, visionAttemptFloor = budget, floor })
+
+	slowFail := recordUpstream(t, func(w http.ResponseWriter, _ *http.Request, _ string) {
+		time.Sleep(300 * time.Millisecond)
+		w.WriteHeader(http.StatusGatewayTimeout)
+		_, _ = io.WriteString(w, `{"error":{"message":"upstream timeout"}}`)
+	})
+	fallbackVision := recordUpstream(t, answerJSON(200, okCompletion))
+	textOnly := recordUpstream(t, answerJSON(200, okCompletion))
+
+	p, _ := newTestGateway(t, func(c *config.Config) {
+		c.Combos = []*config.ModelCombo{{Name: "combo-v", Models: []string{"gemini-4-neon", "glm-5.3"}}}
+		c.Upstreams = []*config.Upstream{
+			upstreamFor("slow", slowFail, "gemini-4-neon", 1),
+			upstreamFor("fallback", fallbackVision, "glm-5v-turbo", 2),
+			upstreamFor("text", textOnly, "glm-5.3", 3),
+		}
+	})
+	res := askWithImage(p, "combo-v", false)
+	if res.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", res.Code, res.Body.String())
+	}
+	if len(slowFail.seen()) != 1 || len(fallbackVision.seen()) != 1 || len(textOnly.seen()) != 0 {
+		t.Fatalf("slow=%d fallback=%d text=%d", len(slowFail.seen()), len(fallbackVision.seen()), len(textOnly.seen()))
+	}
+	if !strings.Contains(fallbackVision.seen()[0], "image_url") {
+		t.Fatalf("fallback vision model lost the image: %v", fallbackVision.seen())
+	}
+}
+
+// On a tier request (e.g. auto-best), a previously cached text-only route must
+// not win phase 1 (cached routes) and strip images ahead of uncached
+// vision-capable routes or vision fallbacks in phase 2.
+func TestTierImageTurnDefersCachedTextOnlyModelUntilVisionRoutesExhausted(t *testing.T) {
+	failingCachedVision := recordUpstream(t, func(w http.ResponseWriter, _ *http.Request, _ string) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"error":{"message":"upstream error"}}`)
+	})
+	uncachedVision := recordUpstream(t, answerJSON(200, okCompletion))
+	cachedTextOnly := recordUpstream(t, answerJSON(200, okCompletion))
+
+	p, _ := newTestGateway(t, func(c *config.Config) {
+		c.Upstreams = []*config.Upstream{
+			upstreamFor("cached-vision", failingCachedVision, "gpt-6.3-astra", 1),
+			upstreamFor("uncached-vision", uncachedVision, "gpt-6.3-astra", 2),
+			upstreamFor("cached-text", cachedTextOnly, "glm-5.3", 3),
+		}
+	})
+	// Prime route cache for cached-vision (which will fail on the image turn)
+	// and cached-text (declared text-only, which would strip the screenshot if
+	// phase 1 tried it before uncached-vision in phase 2).
+	cfg := p.Cfg.Get()
+	p.setCachedUpstream("openai", "gpt-6.3-astra", cfg.Upstreams[0], "up-key")
+	p.setCachedUpstream("openai", "glm-5.3", cfg.Upstreams[2], "up-key")
+
+	logs := captureServerLog(t)
+	res := askWithImage(p, "auto-best", false)
+	if res.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", res.Code, res.Body.String())
+	}
+	if len(failingCachedVision.seen()) != 1 || len(uncachedVision.seen()) != 1 || len(cachedTextOnly.seen()) != 0 {
+		t.Fatalf("cachedVision=%d uncachedVision=%d cachedTextOnly=%d",
+			len(failingCachedVision.seen()), len(uncachedVision.seen()), len(cachedTextOnly.seen()))
+	}
+	if !strings.Contains(uncachedVision.seen()[0], "image_url") {
+		t.Fatalf("uncached vision model lost the image: %v", uncachedVision.seen())
+	}
+	if strings.Contains(logs.String(), "cannot read images") || strings.Contains(logs.String(), "sending it without") {
+		t.Fatalf("unexpected image-drop log when native vision answered: %s", logs.String())
+	}
+}
+
+// When every cached and uncached vision route in a tier fails, a previously
+// cached text-only model still answers in phase 2 with images stripped.
+func TestTierImageTurnFallsBackToCachedTextOnlyAfterAllVisionFails(t *testing.T) {
+	failingVision := recordUpstream(t, func(w http.ResponseWriter, _ *http.Request, _ string) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"error":{"message":"upstream error"}}`)
+	})
+	cachedTextOnly := recordUpstream(t, answerJSON(200, okCompletion))
+
+	p, _ := newTestGateway(t, func(c *config.Config) {
+		c.Upstreams = []*config.Upstream{
+			upstreamFor("vision", failingVision, "gpt-6.3-astra", 1),
+			upstreamFor("cached-text", cachedTextOnly, "glm-5.3", 2),
+		}
+	})
+	cfg := p.Cfg.Get()
+	p.setCachedUpstream("openai", "glm-5.3", cfg.Upstreams[1], "up-key")
+
+	res := askWithImage(p, "auto-best", false)
+	if res.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", res.Code, res.Body.String())
+	}
+	if len(failingVision.seen()) == 0 || len(cachedTextOnly.seen()) != 1 {
+		t.Fatalf("vision=%d cachedText=%d", len(failingVision.seen()), len(cachedTextOnly.seen()))
+	}
+	if strings.Contains(cachedTextOnly.seen()[0], "image_url") || !strings.Contains(cachedTextOnly.seen()[0], "image omitted") {
+		t.Fatalf("text-only fallback should receive stripped note: %v", cachedTextOnly.seen())
+	}
+}
